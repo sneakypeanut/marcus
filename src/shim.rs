@@ -151,9 +151,12 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
             For ANY shell command, file edit, web research, system check, or multi-step task, immediately call `zeroclaw_voice` with `action: \"dispatch\"` and `prompt` (it runs asynchronously in the background and speaks an update when finished) — then reply at once confirming you started it. \
             If the user asks to stop, cancel, or kill background work, immediately call `zeroclaw_voice` with `action: \"cancel_task\"` (and optional `task_id`, or omit for all). \
             Use `zeroclaw_voice` with `action: \"delegate_code\"` only to open a visible coding terminal, `launch_app` (`omarchy-launch-terminal`, `citrix-sandbox`, `omarchy-launch-browser`, or `ladybird`), `show_a2ui`, `handoff_phone`, `hangup`, or `status`. \
-            If `zeroclaw_voice` is unavailable, you may append fallback tags: [[DISPATCH: <task>]], [[LAUNCH: omarchy-launch-terminal]], [[CODE: <task>]], [[HANDOFF_PHONE]], or [[HANGUP]].{active_summary}] {user}"
+            If the user asks to float, go to the background, switch wallpaper versus floating, or toggle how you appear on screen, immediately call `zeroclaw_voice` with `action: \"avatar_mode\"` and `mode` of `floating`, `background`, or `toggle`. Say the mode only after that tool result. \
+            If `zeroclaw_voice` is unavailable, you may append fallback tags: [[DISPATCH: <task>]], [[LAUNCH: omarchy-launch-terminal]], [[CODE: <task>]], [[HANDOFF_PHONE]], [[HANGUP]], or [[AVATAR: floating|background|toggle]].{active_summary}] {user}"
         ),
-        CallSource::Phone => format!("[PHONE CALL] {user}"),
+        CallSource::Phone => format!(
+            "[PHONE CALL — If the user asks to switch the desktop avatar between background and floating, call zeroclaw_voice action avatar_mode with mode floating, background, or toggle before you answer.] {user}"
+        ),
     };
     let agent = app.cfg.gateway.voice_agent.clone();
     let session = app.state.voice_session_id();
@@ -424,6 +427,7 @@ enum InlineDirective {
     A2ui(Value),
     HandoffPhone,
     Hangup,
+    AvatarMode(String),
 }
 
 struct ApprovalSurfaceGuard {
@@ -550,6 +554,14 @@ fn parse_directive(inner: &str) -> Option<InlineDirective> {
         return Some(InlineDirective::HandoffPhone);
     } else if inner.eq_ignore_ascii_case("HANGUP") {
         return Some(InlineDirective::Hangup);
+    } else if let Some(arg) = inner.strip_prefix("AVATAR:") {
+        let mode = arg.trim();
+        if matches!(
+            mode.to_ascii_lowercase().as_str(),
+            "background" | "bg" | "wallpaper" | "floating" | "float" | "overlay" | "toggle" | "switch"
+        ) {
+            return Some(InlineDirective::AvatarMode(mode.to_string()));
+        }
     }
     None
 }
@@ -628,6 +640,19 @@ fn execute_directive(app: &App, source: CallSource, dir: InlineDirective) {
                     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                     let _ = tx.send(IpcCommand::CallStop).await;
                 });
+            }
+        }
+        InlineDirective::AvatarMode(mode) => {
+            match crate::avatar_telemetry::send_display_mode(&mode) {
+                Ok(next) => {
+                    app.state.append_transcript(
+                        source,
+                        TranscriptRole::Tool,
+                        format!("avatar mode: {next}"),
+                        None,
+                    );
+                }
+                Err(err) => tracing::warn!("inline avatar mode failed: {err:#}"),
             }
         }
     }
@@ -760,6 +785,19 @@ mod tests {
         assert!(parse_directive("LAUNCH: sh -c 'touch /tmp/pwned'").is_none());
         assert!(parse_directive("LAUNCH: citrix-sandbox; id").is_none());
         assert!(parse_directive("LAUNCH: /usr/bin/notify-send").is_none());
+        assert_eq!(
+            parse_directive("AVATAR: floating"),
+            Some(InlineDirective::AvatarMode("floating".to_string()))
+        );
+        assert_eq!(
+            parse_directive("AVATAR: background"),
+            Some(InlineDirective::AvatarMode("background".to_string()))
+        );
+        assert_eq!(
+            parse_directive("AVATAR: toggle"),
+            Some(InlineDirective::AvatarMode("toggle".to_string()))
+        );
+        assert!(parse_directive("AVATAR: somewhere").is_none());
     }
 
     #[tokio::test]

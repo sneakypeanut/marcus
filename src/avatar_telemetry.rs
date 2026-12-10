@@ -273,22 +273,27 @@ pub fn current_display_mode() -> String {
 /// Returns the resulting mode string.
 pub fn send_display_mode(mode: &str) -> anyhow::Result<String> {
     let cur = current_display_mode();
-    let next = if mode.trim().eq_ignore_ascii_case("toggle") {
-        if cur == "floating" {
-            "background"
-        } else {
-            "floating"
+    let next = match mode.trim().to_ascii_lowercase().as_str() {
+        "toggle" | "switch" => {
+            if cur == "floating" {
+                "background"
+            } else {
+                "floating"
+            }
         }
-    } else if mode.trim().eq_ignore_ascii_case("floating") || mode.trim().eq_ignore_ascii_case("float") {
-        "floating"
-    } else if mode.trim().eq_ignore_ascii_case("background") || mode.trim().eq_ignore_ascii_case("bg") {
-        "background"
-    } else {
-        anyhow::bail!("unknown avatar mode '{mode}' (expected background, floating, or toggle)");
+        "floating" | "float" | "overlay" => "floating",
+        "background" | "bg" | "wallpaper" => "background",
+        _ => anyhow::bail!(
+            "unknown avatar mode '{mode}' (expected background, floating, or toggle)"
+        ),
     };
-    let _ = std::fs::write(avatar_mode_file(), format!("{next}\n"));
+    std::fs::write(avatar_mode_file(), format!("{next}\n"))
+        .map_err(|err| anyhow::anyhow!("failed to record avatar mode: {err}"))?;
     let obj = serde_json::json!({ "type": "display_mode", "mode": next });
-    let _ = send_one_shot(&obj.to_string());
+    if let Err(err) = send_one_shot(&obj.to_string()) {
+        let _ = std::fs::write(avatar_mode_file(), format!("{cur}\n"));
+        anyhow::bail!("avatar did not accept the mode change: {err}");
+    }
     Ok(next.to_string())
 }
 

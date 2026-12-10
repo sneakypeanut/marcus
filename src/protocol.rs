@@ -141,6 +141,8 @@ pub enum IpcCommand {
     DispatchTask { prompt: String },
     DelegateCode { prompt: String, cwd: Option<String> },
     LaunchApp { command: String },
+    /// Switch the on-screen avatar between wallpaper and floating overlay.
+    AvatarMode { mode: String },
     A2uiAction(A2uiActionPayload),
     CancelTask { id: String },
     ResetSession,

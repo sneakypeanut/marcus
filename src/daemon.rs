@@ -416,6 +416,18 @@ async fn handle_command(ctx: &DaemonContext, cmd: IpcCommand) -> IpcResponse {
                 },
             }
         }
+        IpcCommand::AvatarMode { mode } => match crate::avatar_telemetry::send_display_mode(&mode) {
+            Ok(next) => IpcResponse {
+                ok: true,
+                message: format!("avatar mode is {next}"),
+                snapshot: Some(ctx.state.snapshot()),
+            },
+            Err(err) => IpcResponse {
+                ok: false,
+                message: format!("{err:#}"),
+                snapshot: Some(ctx.state.snapshot()),
+            },
+        },
         IpcCommand::LaunchApp { command } => {
             match crate::coder::hyprctl_launch_app(&command) {
                 Ok(()) => IpcResponse {

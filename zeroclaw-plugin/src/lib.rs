@@ -63,6 +63,8 @@ struct VoiceArgs {
     surface_id: Option<String>,
     #[serde(default)]
     envelope: Option<Value>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 impl ToolGuest for VoicePlugin {
@@ -84,7 +86,8 @@ impl ToolGuest for VoicePlugin {
          'delegate_code' (open a terminal running a priority coding agent for a coding task), \
          'show_a2ui' (render a native Omarchy Quickshell A2UI v1.0 popup card), \
          'mute_toggle' (toggle microphone mute), \
-         'hangup' (end the active desktop voice call)."
+         'hangup' (end the active desktop voice call), \
+         'avatar_mode' (switch the on-screen avatar between background wallpaper and floating overlay; mode is required: background, floating, or toggle). Call avatar_mode immediately when the user asks to float, go to the background, switch mode, or toggle how you appear. Never claim the mode changed unless this action succeeds."
             .to_string()
     }
 
@@ -104,7 +107,8 @@ impl ToolGuest for VoicePlugin {
                         "delegate_code",
                         "show_a2ui",
                         "mute_toggle",
-                        "hangup"
+                        "hangup",
+                        "avatar_mode"
                     ],
                     "description": "The voice daemon action to execute."
                 },
@@ -157,6 +161,11 @@ impl ToolGuest for VoicePlugin {
                 "envelope": {
                     "type": "object",
                     "description": "Optional raw A2UI v1.0 updateComponents envelope JSON object (only if you need custom layout; prefer title/body/buttons)."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["background", "floating", "toggle"],
+                    "description": "Avatar display mode for action 'avatar_mode'. background is the wallpaper, floating is the click-through overlay, toggle flips the current mode."
                 }
             },
             "required": ["action"],
@@ -235,6 +244,32 @@ impl ToolGuest for VoicePlugin {
             }
             "mute_toggle" => {
                 let payload = json!({ "cmd": "call_mute_toggle" });
+                http_request(Method::Post, "/api/command", Some(&payload))
+            }
+            "avatar_mode" => {
+                let mode = args
+                    .mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "avatar_mode requires 'mode' (background, floating, or toggle)".to_string()
+                    })?;
+                let canonical = match mode.to_ascii_lowercase().as_str() {
+                    "background" | "bg" | "wallpaper" => "background",
+                    "floating" | "float" | "overlay" => "floating",
+                    "toggle" | "switch" => "toggle",
+                    other => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: String::new(),
+                            error: Some(format!(
+                                "unknown avatar mode '{other}' (expected background, floating, or toggle)"
+                            )),
+                        });
+                    }
+                };
+                let payload = json!({ "cmd": "avatar_mode", "mode": canonical });
                 http_request(Method::Post, "/api/command", Some(&payload))
             }
             "show_a2ui" => {

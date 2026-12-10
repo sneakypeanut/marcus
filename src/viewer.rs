@@ -236,6 +236,25 @@ async fn api_command(
     State(app): State<ViewerState>,
     Json(cmd): Json<IpcCommand>,
 ) -> impl IntoResponse {
+    if let IpcCommand::AvatarMode { mode } = &cmd {
+        return match crate::avatar_telemetry::send_display_mode(mode) {
+            Ok(next) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "mode": next,
+                    "message": format!("avatar mode is {next}"),
+                })),
+            ),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "message": format!("{err:#}"),
+                })),
+            ),
+        };
+    }
     if let Some(workers) = &app.workers {
         match cmd {
             IpcCommand::DispatchTask { prompt } => {
