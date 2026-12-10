@@ -218,9 +218,9 @@ pub async fn locate_on_screen(
             "-i",
             &raw_png.to_string_lossy(),
             "-vf",
-            "scale='min(1280,iw)':-2",
+            "scale='min(1920,iw)':-2",
             "-q:v",
-            "4",
+            "2",
             &out_jpg.to_string_lossy(),
         ])
         .status()
@@ -230,12 +230,13 @@ pub async fn locate_on_screen(
     }
 
     let prompt = format!(
-        "Locate the exact center on screen of: {target}.\n\
-         Respond with ONLY a single-line JSON object and no markdown or explanation:\n\
-         {{\"x\": <integer 0 to 1000 from left edge>, \"y\": <integer 0 to 1000 from top edge>, \"label\": \"<short 2-5 word callout>\"}}\n\
-         If the element is not visible on screen, respond ONLY with {{\"error\": \"not found\"}}."
+        "Locate \"{target}\" in this desktop screenshot. Look carefully at browser toolbars, \
+         icons, tabs, menus, and page buttons.\n\
+         Output ONLY a JSON object with its 0-1000 normalized bounding box:\n\
+         {{\"bbox_2d\": [x1, y1, x2, y2], \"label\": \"<short 2-4 word callout>\"}}\n\
+         Only output {{\"error\": \"not found\"}} if it is definitely not visible."
     );
-    let raw = query_vlm(&out_jpg, &prompt).await?;
+    let raw = query_vlm_with_temp(&out_jpg, &prompt, 0.0, 180).await?;
     parse_grounding_json(&raw, target)
 }
 
@@ -269,34 +270,68 @@ pub fn parse_grounding_json(raw: &str, fallback_label: &str) -> Result<(f32, f32
     if let Some(err) = val.get("error").and_then(Value::as_str) {
         bail!("element not located on screen: {err}");
     }
-    let x_raw = val
-        .get("x")
-        .and_then(Value::as_f64)
-        .with_context(|| format!("missing numeric x in grounding JSON: {raw}"))? as f32;
-    let y_raw = val
-        .get("y")
-        .and_then(Value::as_f64)
-        .with_context(|| format!("missing numeric y in grounding JSON: {raw}"))? as f32;
+
+    let (x_raw, y_raw) = if let Some(b) = val.get("bbox_2d").and_then(Value::as_array)
+        && b.len() == 4
+    {
+        let x1 = b[0].as_f64().context("non-numeric bbox_2d[0]")? as f32;
+        let y1 = b[1].as_f64().context("non-numeric bbox_2d[1]")? as f32;
+        let x2 = b[2].as_f64().context("non-numeric bbox_2d[2]")? as f32;
+        let y2 = b[3].as_f64().context("non-numeric bbox_2d[3]")? as f32;
+        ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
+    } else if let Some(p) = val.get("point_2d").and_then(Value::as_array)
+        && p.len() == 2
+    {
+        let x = p[0].as_f64().context("non-numeric point_2d[0]")? as f32;
+        let y = p[1].as_f64().context("non-numeric point_2d[1]")? as f32;
+        (x, y)
+    } else {
+        let x = val
+            .get("x")
+            .and_then(Value::as_f64)
+            .with_context(|| format!("missing bbox_2d / point_2d / x in grounding JSON: {raw}"))?
+            as f32;
+        let y = val
+            .get("y")
+            .and_then(Value::as_f64)
+            .with_context(|| format!("missing bbox_2d / point_2d / y in grounding JSON: {raw}"))?
+            as f32;
+        (x, y)
+    };
+
     let nx = if x_raw > 1.0 { x_raw / 1000.0 } else { x_raw }.clamp(0.01, 0.99);
     let ny = if y_raw > 1.0 { y_raw / 1000.0 } else { y_raw }.clamp(0.01, 0.99);
     let label = val
         .get("label")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("short callout")
+                && !s.eq_ignore_ascii_case("<short 2-4 word callout>")
+        })
         .unwrap_or(fallback_label)
         .to_string();
     Ok((nx, ny, label))
 }
 
 async fn query_vlm(img_path: &Path, prompt: &str) -> Result<String> {
+    query_vlm_with_temp(img_path, prompt, 0.2, 320).await
+}
+
+async fn query_vlm_with_temp(
+    img_path: &Path,
+    prompt: &str,
+    temperature: f32,
+    max_tokens: u32,
+) -> Result<String> {
     let bytes = std::fs::read(img_path)
         .with_context(|| format!("failed to read captured image {}", img_path.display()))?;
     let b64 = B64.encode(bytes);
     let payload = json!({
         "model": "qwen3-vl-8b",
-        "max_tokens": 320,
-        "temperature": 0.2,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
         "messages": [{
             "role": "user",
             "content": [
@@ -386,6 +421,15 @@ mod tests {
         assert!((x - 0.75).abs() < 1e-4);
         assert!((y - 0.25).abs() < 1e-4);
         assert_eq!(label, "Click Save");
+
+        let (bx, by, blabel) = parse_grounding_json(
+            "{\"bbox_2d\": [100, 200, 300, 400], \"label\": \"short callout\"}",
+            "Reload button",
+        )
+        .unwrap();
+        assert!((bx - 0.20).abs() < 1e-4);
+        assert!((by - 0.30).abs() < 1e-4);
+        assert_eq!(blabel, "Reload button");
 
         assert!(parse_grounding_json("{\"error\":\"not found\"}", "Save").is_err());
     }
