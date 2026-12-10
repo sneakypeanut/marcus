@@ -1,0 +1,10 @@
+name = "zeroclaw-voice"
+version = "0.1.0"
+description = "Control the local zeroclaw-voice live desktop/SIP voice daemon (launch allowlisted apps, delegate coding agents, warm phone handoff, native Omarchy A2UI popup cards, call status & hangup)."
+author = "zeroclaw-voice"
+wasm_path = "zeroclaw_voice_plugin.wasm"
+capabilities = ["tool"]
+permissions = ["http_client"]
+
+[egress]
+hosts = ["127.0.0.1"]

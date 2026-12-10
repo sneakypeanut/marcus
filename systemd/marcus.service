@@ -1,0 +1,17 @@
+[Unit]
+Description=Marcus Unified AI Assistant Stack (ZeroClaw, Speech, Voice, SIP, Vision, Avatar)
+After=graphical-session.target pipewire.service network-online.target
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/marcus supervise
+Restart=always
+RestartSec=2
+KillMode=control-group
+Environment=HOME=%h
+Environment=RUST_LOG=zeroclaw_voice=info
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
+
+[Install]
+WantedBy=default.target

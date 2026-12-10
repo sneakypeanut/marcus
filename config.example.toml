@@ -1,0 +1,88 @@
+# zeroclaw-voice configuration
+# Copy to ~/.config/zeroclaw-voice/config.toml
+
+[gateway]
+# ZeroClaw gateway WebSocket endpoint
+ws_url = "ws://127.0.0.1:42617/ws/chat"
+# File containing the paired ZeroClaw bearer token (chmod 600)
+token_file = "~/.zeroclaw/voice/token"
+# Fast conversational front-end agent alias (no blocking tool loops)
+voice_agent = "voice"
+# Persistent session ID for live voice conversations
+voice_session_id = "voice-live"
+# Background worker agent alias (full powers for async commands/tasks)
+worker_agent = "omarchy"
+
+[shim]
+# OpenAI-compatible SSE endpoint consumed by the realtime speech pipeline
+bind = "127.0.0.1:9119"
+model_name = "conduit"
+
+[realtime]
+# Local speech-to-speech OpenAI-Realtime WebSocket (e.g. Qwen container)
+ws_url = "ws://127.0.0.1:8765/v1/realtime"
+# TTS HTTP endpoint for proactive spoken updates
+tts_url = "http://127.0.0.1:8766/v1/audio/speech"
+tts_model = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+tts_voice = "Aiden"
+sample_rate = 16000
+channels = 1
+
+[audio]
+# Enable PipeWire WebRTC acoustic echo cancellation (recommended for speakers + headphones)
+echo_cancel = true
+# Lock file shared with SIP phone calls (flock)
+call_lock_file = "~/.zeroclaw/voice/call.lock"
+# Pre-call default audio devices file written by SIP handler
+saved_defaults_file = "~/.zeroclaw/voice/saved_defaults"
+# Sink/source name prefixes to never treat as hardware devices
+exclude_prefixes = ["zc_"]
+
+[speaker]
+# Only forward speech matching your enrolled voiceprint (run `zeroclaw-voice enroll` first)
+enabled = false
+# Cosine similarity threshold (0.55..0.68 typical; higher = stricter)
+threshold = 0.58
+voiceprint_path = "~/.config/zeroclaw-voice/voiceprint.json"
+model_path = "~/.local/share/zeroclaw-voice/models/wespeaker_en_voxceleb_CAM++.onnx"
+window_ms = 1500
+hold_open_ms = 2500
+min_rms = 0.008
+
+[wake_word]
+# Optional pure-Rust wake word listener (run `zeroclaw-voice wake-enroll --phrase "hey claw"` first)
+enabled = false
+model_path = "~/.config/zeroclaw-voice/wakeword.rpw"
+threshold = 0.50
+averaged_threshold = 0.25
+cooldown_ms = 3000
+
+[sip]
+# Native Rust SIP inbound + realtime audio bridge (`zeroclaw-voice sip`)
+pjsua_dir = "~/.zeroclaw/pjsua"
+inbound_config = "~/.zeroclaw/voice/pjsua-in-default.cfg"
+outbound_config = "~/.zeroclaw/pjsua/pjsua-voice.cfg"
+env_file = "~/.zeroclaw/migration.env"
+allowed_caller_uri = ""
+greeting_wav = "~/.zeroclaw/voice/greeting.wav"
+remote_sink = "zc_remote"
+local_sink = "zc_local"
+
+[coding_agents]
+# Priority-ordered coding agent CLIs for `zeroclaw-voice code "<task>"`
+# Automatically falls back to the next installed agent if one is unavailable or fails
+priority = ["agy", "grok", "amp", "copilot", "opencode"]
+default_cwd = "~"
+terminal_cmd = "omarchy-launch-terminal"
+
+[viewer]
+# Loopback HTTP + SSE server for the single-window live dashboard
+bind = "127.0.0.1:9120"
+# Persistent Markdown transcript log
+transcript_path = "~/.local/state/zeroclaw-voice/transcript.md"
+# Auto-open/focus viewer window when a live call starts
+open_on_call = true
+
+[ipc]
+# Unix domain socket for daemon <-> CLI / bar-plugin control
+socket_path = "$XDG_RUNTIME_DIR/zeroclaw-voice.sock"

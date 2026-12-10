@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "marcus",
+  "name": "Marcus",
+  "version": "0.1.0",
+  "author": "sneakypeanut",
+  "license": "MIT",
+  "description": "Live Marcus voice calls in the bar: call state, background task count, and controls for desktop and phone calls.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Marcus",
+    "description": "Shows the live call state and active background threads, with call, mute, and viewer controls.",
+    "category": "AI",
+    "aliases": [
+      "marcus",
+      "voice",
+      "live-call"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "tooltip": "Marcus",
+  "title": "Marcus",
+  "idle": "Idle",
+  "connecting": "Connecting",
+  "live": "Live",
+  "muted": "Muted",
+  "error": "Error",
+  "desktop": "Desktop",
+  "phone": "Phone",
+  "noSource": "No source",
+  "activeTasks": {
+    "one": "%1 active task",
+    "other": "%1 active tasks"
+  },
+  "toggleCall": "Toggle call",
+  "mute": "Mute",
+  "unmute": "Unmute",
+  "openViewer": "Open viewer",
+  "daemonOffline": "Marcus daemon is not running",
+  "badStatus": "Could not read Marcus status"
+}

@@ -1,0 +1,30 @@
+package zeroclaw:plugin@0.1.0;
+
+interface types {
+    type json-string = string;
+}
+
+interface plugin-info {
+    plugin-name: func() -> string;
+    plugin-version: func() -> string;
+}
+
+interface tool {
+    use types.{json-string};
+
+    record tool-result {
+        success: bool,
+        output: string,
+        error: option<string>,
+    }
+
+    name: func() -> string;
+    description: func() -> string;
+    parameters-schema: func() -> json-string;
+    execute: func(args: json-string) -> result<tool-result, string>;
+}
+
+world voice-tool {
+    export plugin-info;
+    export tool;
+}
