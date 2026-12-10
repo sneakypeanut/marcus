@@ -149,7 +149,7 @@ enum AvatarAction {
         monitor: Option<String>,
         #[arg(long, default_value_t = 9)]
         seconds: u64,
-        #[arg(trailing_var_arg = true, required = true)]
+        #[arg(required = true)]
         target: Vec<String>,
     },
     /// Clear any active screen pointer callout
