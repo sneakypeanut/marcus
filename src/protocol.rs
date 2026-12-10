@@ -92,6 +92,12 @@ pub struct AppStateSnapshot {
     pub surfaces: Vec<A2uiSurface>,
     #[serde(default)]
     pub avatar_mode: String,
+    #[serde(default = "default_true")]
+    pub captions_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

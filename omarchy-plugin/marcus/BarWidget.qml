@@ -17,6 +17,7 @@ BarWidget {
   property string callState: "idle"
   property string callSource: ""
   property string avatarMode: "background"
+  property bool captionsEnabled: true
   property int activeTasks: 0
   property string lastError: ""
   property bool popupOpen: false
@@ -85,6 +86,13 @@ BarWidget {
 
   function clearPointer() {
     Quickshell.execDetached(["marcus", "avatar", "clear-point"])
+  }
+
+  function toggleCaptions() {
+    var next = !captionsEnabled
+    captionsEnabled = next
+    Quickshell.execDetached(["marcus", "avatar", "captions", next ? "on" : "off"])
+    refreshTimer.restart()
   }
 
   function openViewer() {
@@ -201,6 +209,7 @@ BarWidget {
       callState = String(snapshot.call_state || "idle")
       callSource = snapshot.call_source ? String(snapshot.call_source) : ""
       if (snapshot.avatar_mode) avatarMode = String(snapshot.avatar_mode)
+      if (snapshot.captions_enabled !== undefined) captionsEnabled = Boolean(snapshot.captions_enabled)
       activeTasks = Number(snapshot.active_tasks || 0)
       var allSurfaces = Array.isArray(snapshot.surfaces) ? snapshot.surfaces : []
       var surfaces = []
@@ -532,6 +541,29 @@ BarWidget {
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
           onClicked: root.clearPointer()
+        }
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("captions")
+          color: Qt.darker(Commons.Color.popups.text, 1.35)
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Button {
+          text: (root.captionsEnabled ? "● " : "○ ") + (root.captionsEnabled ? strings.t("captionsOn") : strings.t("captionsOff"))
+          foreground: root.captionsEnabled ? Commons.Color.accent : Commons.Color.popups.text
+          fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+          horizontalPadding: Style.spacing.controlPaddingX
+          verticalPadding: Style.spacing.controlPaddingY
+          onClicked: root.toggleCaptions()
         }
       }
 

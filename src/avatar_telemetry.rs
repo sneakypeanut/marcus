@@ -327,11 +327,43 @@ pub fn send_point(x: f32, y: f32, label: Option<&str>, duration_ms: Option<u64>)
     Ok(())
 }
 
-/// Dismiss any active screen pointer callout.
+/// Clear any active screen pointer callout.
 pub fn send_point_clear() -> anyhow::Result<()> {
     let obj = serde_json::json!({ "type": "point_clear" });
     let _ = send_one_shot(&obj.to_string());
     Ok(())
+}
+
+fn avatar_captions_file() -> PathBuf {
+    PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into()))
+        .join("marcus-avatar-captions")
+}
+
+/// Read whether the floating live caption pill is currently shown (defaults to `true`).
+pub fn current_captions_enabled() -> bool {
+    match std::fs::read_to_string(avatar_captions_file()) {
+        Ok(s) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "off" | "false" | "0" | "hide" | "hidden"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Show, hide, or toggle the floating live caption window (`"on"`, `"off"`, or `"toggle"`).
+pub fn send_captions(mode: &str) -> anyhow::Result<bool> {
+    let cur = current_captions_enabled();
+    let next = match mode.trim().to_ascii_lowercase().as_str() {
+        "toggle" => !cur,
+        "on" | "true" | "1" | "show" => true,
+        "off" | "false" | "0" | "hide" | "hidden" => false,
+        other => anyhow::bail!("unknown captions mode '{other}' (expected on, off, or toggle)"),
+    };
+    let label = if next { "on" } else { "off" };
+    let _ = std::fs::write(avatar_captions_file(), format!("{label}\n"));
+    let obj = serde_json::json!({ "type": "captions", "mode": label });
+    let _ = send_one_shot(&obj.to_string());
+    Ok(next)
 }
 
 /// Immediately cancel any queued/in-flight TTS animation frames (barge-in / cancel).

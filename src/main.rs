@@ -154,6 +154,10 @@ enum AvatarAction {
     },
     /// Clear any active screen pointer callout
     ClearPoint,
+    /// Show, hide, or toggle the floating live caption window (`on`, `off`, or `toggle`)
+    Captions {
+        mode: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -323,6 +327,15 @@ async fn main() -> Result<()> {
             AvatarAction::ClearPoint => {
                 marcus::avatar_telemetry::send_point_clear()?;
                 println!("ok");
+                Ok(())
+            }
+            AvatarAction::Captions { mode } => {
+                let enabled = if let Some(m) = mode {
+                    marcus::avatar_telemetry::send_captions(&m)?
+                } else {
+                    marcus::avatar_telemetry::current_captions_enabled()
+                };
+                println!("{}", if enabled { "on" } else { "off" });
                 Ok(())
             }
         },

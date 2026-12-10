@@ -23,6 +23,9 @@
   "bottomLeft": "Corner",
   "followTile": "Follow tile",
   "clearPoint": "Clear pointer",
+  "captions": "Captions",
+  "captionsOn": "Shown",
+  "captionsOff": "Hidden",
   "daemonOffline": "Marcus daemon is not running",
   "badStatus": "Could not read Marcus status"
 }

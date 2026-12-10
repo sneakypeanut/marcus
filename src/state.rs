@@ -84,6 +84,7 @@ impl SharedState {
             transcript: g.transcript.clone(),
             surfaces,
             avatar_mode: crate::avatar_telemetry::current_display_mode(),
+            captions_enabled: crate::avatar_telemetry::current_captions_enabled(),
         }
     }
 
