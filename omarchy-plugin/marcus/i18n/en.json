@@ -17,6 +17,12 @@
   "mute": "Mute",
   "unmute": "Unmute",
   "openViewer": "Open viewer",
+  "avatarMode": "Avatar",
+  "background": "Background",
+  "floating": "Floating",
+  "bottomLeft": "Corner",
+  "followTile": "Follow tile",
+  "clearPoint": "Clear pointer",
   "daemonOffline": "Marcus daemon is not running",
   "badStatus": "Could not read Marcus status"
 }

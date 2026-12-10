@@ -16,6 +16,7 @@ BarWidget {
 
   property string callState: "idle"
   property string callSource: ""
+  property string avatarMode: "background"
   property int activeTasks: 0
   property string lastError: ""
   property bool popupOpen: false
@@ -64,6 +65,26 @@ BarWidget {
   function toggleMute() {
     Quickshell.execDetached(["marcus", "call", "mute"])
     refreshTimer.restart()
+  }
+
+  function setAvatarMode(mode) {
+    avatarMode = mode
+    Quickshell.execDetached(["marcus", "avatar", "mode", mode])
+    refreshTimer.restart()
+  }
+
+  function toggleAvatarMode() {
+    setAvatarMode(avatarMode === "floating" ? "background" : "floating")
+  }
+
+  function moveAvatar(anchor) {
+    avatarMode = "floating"
+    Quickshell.execDetached(["marcus", "avatar", "move", "--anchor", anchor])
+    refreshTimer.restart()
+  }
+
+  function clearPointer() {
+    Quickshell.execDetached(["marcus", "avatar", "clear-point"])
   }
 
   function openViewer() {
@@ -179,6 +200,7 @@ BarWidget {
       if (!snapshot) return
       callState = String(snapshot.call_state || "idle")
       callSource = snapshot.call_source ? String(snapshot.call_source) : ""
+      if (snapshot.avatar_mode) avatarMode = String(snapshot.avatar_mode)
       activeTasks = Number(snapshot.active_tasks || 0)
       var allSurfaces = Array.isArray(snapshot.surfaces) ? snapshot.surfaces : []
       var surfaces = []
@@ -444,6 +466,72 @@ BarWidget {
               }
             }
           }
+        }
+      }
+
+      PanelSeparator { foreground: Commons.Color.popups.text; width: parent.width }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("avatarMode")
+          color: Qt.darker(Commons.Color.popups.text, 1.35)
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Button {
+          text: (root.avatarMode === "background" ? "● " : "") + strings.t("background")
+          foreground: root.avatarMode === "background" ? Commons.Color.accent : Commons.Color.popups.text
+          fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+          horizontalPadding: Style.spacing.controlPaddingX
+          verticalPadding: Style.spacing.controlPaddingY
+          onClicked: root.setAvatarMode("background")
+        }
+
+        Button {
+          text: (root.avatarMode === "floating" ? "● " : "") + strings.t("floating")
+          foreground: root.avatarMode === "floating" ? Commons.Color.accent : Commons.Color.popups.text
+          fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+          horizontalPadding: Style.spacing.controlPaddingX
+          verticalPadding: Style.spacing.controlPaddingY
+          onClicked: root.setAvatarMode("floating")
+        }
+      }
+
+      Row {
+        visible: root.avatarMode === "floating"
+        spacing: Style.space(6)
+
+        Button {
+          text: strings.t("bottomLeft")
+          foreground: Commons.Color.popups.text
+          fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+          horizontalPadding: Style.spacing.controlPaddingX
+          verticalPadding: Style.spacing.controlPaddingY
+          onClicked: root.moveAvatar("bottom-left")
+        }
+
+        Button {
+          text: strings.t("followTile")
+          foreground: Commons.Color.popups.text
+          fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+          horizontalPadding: Style.spacing.controlPaddingX
+          verticalPadding: Style.spacing.controlPaddingY
+          onClicked: root.moveAvatar("tile")
+        }
+
+        Button {
+          text: strings.t("clearPoint")
+          foreground: Commons.Color.popups.text
+          fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+          horizontalPadding: Style.spacing.controlPaddingX
+          verticalPadding: Style.spacing.controlPaddingY
+          onClicked: root.clearPointer()
         }
       }
 

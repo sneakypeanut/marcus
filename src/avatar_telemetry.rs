@@ -243,6 +243,97 @@ pub fn emit_caption(role: &str, text: &str, is_final: bool) {
     try_send(&obj.to_string());
 }
 
+fn avatar_socket_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into()))
+        .join("optimus-avatar.sock")
+}
+
+fn avatar_mode_file() -> PathBuf {
+    PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into()))
+        .join("marcus-avatar-mode")
+}
+
+/// Send a single control datagram directly without starting the TTS pacer thread.
+fn send_one_shot(payload: &str) -> std::io::Result<()> {
+    let sock = UnixDatagram::unbound()?;
+    sock.set_nonblocking(true)?;
+    sock.send_to(payload.as_bytes(), avatar_socket_path())?;
+    Ok(())
+}
+
+/// Read the avatar's currently persisted display mode (`"background"` or `"floating"`).
+pub fn current_display_mode() -> String {
+    match std::fs::read_to_string(avatar_mode_file()) {
+        Ok(s) if s.trim().eq_ignore_ascii_case("floating") => "floating".to_string(),
+        _ => "background".to_string(),
+    }
+}
+
+/// Switch or toggle avatar display mode (`"background"`, `"floating"`, or `"toggle"`).
+/// Returns the resulting mode string.
+pub fn send_display_mode(mode: &str) -> anyhow::Result<String> {
+    let cur = current_display_mode();
+    let next = if mode.trim().eq_ignore_ascii_case("toggle") {
+        if cur == "floating" {
+            "background"
+        } else {
+            "floating"
+        }
+    } else if mode.trim().eq_ignore_ascii_case("floating") || mode.trim().eq_ignore_ascii_case("float") {
+        "floating"
+    } else if mode.trim().eq_ignore_ascii_case("background") || mode.trim().eq_ignore_ascii_case("bg") {
+        "background"
+    } else {
+        anyhow::bail!("unknown avatar mode '{mode}' (expected background, floating, or toggle)");
+    };
+    let _ = std::fs::write(avatar_mode_file(), format!("{next}\n"));
+    let obj = serde_json::json!({ "type": "display_mode", "mode": next });
+    let _ = send_one_shot(&obj.to_string());
+    Ok(next.to_string())
+}
+
+/// Move floating Marcus to an anchor (`bottom-left`, `bottom-right`, `top-left`,
+/// `top-right`, `center`, `tile`) or explicit screen coordinates `(x, y)`.
+pub fn send_move(anchor: Option<&str>, x: Option<f32>, y: Option<f32>) -> anyhow::Result<()> {
+    let mut obj = serde_json::json!({ "type": "move" });
+    if let Some(a) = anchor {
+        obj["anchor"] = serde_json::json!(a);
+    }
+    if let (Some(xv), Some(yv)) = (x, y) {
+        obj["x"] = serde_json::json!(xv);
+        obj["y"] = serde_json::json!(yv);
+    }
+    let _ = std::fs::write(avatar_mode_file(), "floating\n");
+    let _ = send_one_shot(&obj.to_string());
+    Ok(())
+}
+
+/// Highlight and point at a screen location `(x, y)` (0..1 normalized or pixels) with an optional label.
+pub fn send_point(x: f32, y: f32, label: Option<&str>, duration_ms: Option<u64>) -> anyhow::Result<()> {
+    let mut obj = serde_json::json!({
+        "type": "point",
+        "x": x,
+        "y": y,
+    });
+    if let Some(l) = label {
+        if !l.trim().is_empty() {
+            obj["label"] = serde_json::json!(l.trim());
+        }
+    }
+    if let Some(ms) = duration_ms {
+        obj["duration_ms"] = serde_json::json!(ms);
+    }
+    let _ = send_one_shot(&obj.to_string());
+    Ok(())
+}
+
+/// Dismiss any active screen pointer callout.
+pub fn send_point_clear() -> anyhow::Result<()> {
+    let obj = serde_json::json!({ "type": "point_clear" });
+    let _ = send_one_shot(&obj.to_string());
+    Ok(())
+}
+
 /// Immediately cancel any queued/in-flight TTS animation frames (barge-in / cancel).
 pub fn flush_tts() {
     let t = instance();

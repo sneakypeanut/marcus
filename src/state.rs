@@ -83,6 +83,7 @@ impl SharedState {
             tasks,
             transcript: g.transcript.clone(),
             surfaces,
+            avatar_mode: crate::avatar_telemetry::current_display_mode(),
         }
     }
 

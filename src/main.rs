@@ -96,10 +96,10 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         seconds: u64,
     },
-    /// Enroll a custom pure-Rust wake word (e.g. "hey claw", "hey omarchy", "hey computer")
+    /// Enroll a custom pure-Rust wake word (e.g. "hey marcus")
     WakeEnroll {
         /// Custom wake phrase name
-        #[arg(long, default_value = "hey claw")]
+        #[arg(long, default_value = "hey marcus")]
         phrase: String,
         /// Number of voice samples to record
         #[arg(long, default_value_t = 4)]
@@ -108,6 +108,52 @@ enum Commands {
         #[arg(long, default_value_t = 2)]
         seconds: u64,
     },
+    /// Control the 3D Marcus avatar (background vs floating, move, or point on screen)
+    Avatar {
+        #[command(subcommand)]
+        action: AvatarAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AvatarAction {
+    /// Get or set display mode (`background`, `floating`, or `toggle`)
+    Mode {
+        mode: Option<String>,
+    },
+    /// Move floating Marcus to an anchor (`bottom-left`, `bottom-right`, `top-left`, `top-right`, `center`, `tile`) or coordinates
+    Move {
+        #[arg(long)]
+        anchor: Option<String>,
+        #[arg(long)]
+        x: Option<f32>,
+        #[arg(long)]
+        y: Option<f32>,
+    },
+    /// Point at exact screen coordinates (`0..1` normalized or pixel coordinates) with an optional callout label
+    Point {
+        #[arg(long)]
+        x: f32,
+        #[arg(long)]
+        y: f32,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value_t = 9)]
+        seconds: u64,
+    },
+    /// Visually locate a UI element on screen with Qwen3-VL and point Marcus at it
+    PointAt {
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        monitor: Option<String>,
+        #[arg(long, default_value_t = 9)]
+        seconds: u64,
+        #[arg(trailing_var_arg = true, required = true)]
+        target: Vec<String>,
+    },
+    /// Clear any active screen pointer callout
+    ClearPoint,
 }
 
 #[derive(Subcommand)]
@@ -217,6 +263,69 @@ async fn main() -> Result<()> {
             clips,
             seconds,
         } => marcus::wake::enroll_wake_word(&cfg, &phrase, clips, seconds).await,
+        Commands::Avatar { action } => match action {
+            AvatarAction::Mode { mode } => {
+                if let Some(m) = mode {
+                    let next = marcus::avatar_telemetry::send_display_mode(&m)?;
+                    println!("{next}");
+                } else {
+                    println!("{}", marcus::avatar_telemetry::current_display_mode());
+                }
+                Ok(())
+            }
+            AvatarAction::Move { anchor, x, y } => {
+                let eff_anchor = if anchor.is_none() && (x.is_none() || y.is_none()) {
+                    Some("bottom-left")
+                } else {
+                    anchor.as_deref()
+                };
+                marcus::avatar_telemetry::send_move(eff_anchor, x, y)?;
+                println!("ok");
+                Ok(())
+            }
+            AvatarAction::Point {
+                x,
+                y,
+                label,
+                seconds,
+            } => {
+                marcus::avatar_telemetry::send_point(
+                    x,
+                    y,
+                    label.as_deref(),
+                    Some(seconds.saturating_mul(1000)),
+                )?;
+                println!("ok");
+                Ok(())
+            }
+            AvatarAction::PointAt {
+                label,
+                monitor,
+                seconds,
+                target,
+            } => {
+                let query = target.join(" ");
+                let (nx, ny, auto_label) =
+                    marcus::vision::locate_on_screen(&query, monitor.as_deref()).await?;
+                let shown = label.unwrap_or(auto_label);
+                marcus::avatar_telemetry::send_point(
+                    nx,
+                    ny,
+                    Some(&shown),
+                    Some(seconds.saturating_mul(1000)),
+                )?;
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "x": nx, "y": ny, "label": shown })
+                );
+                Ok(())
+            }
+            AvatarAction::ClearPoint => {
+                marcus::avatar_telemetry::send_point_clear()?;
+                println!("ok");
+                Ok(())
+            }
+        },
         Commands::Call { action } => {
             let cmd = match action {
                 CallAction::Start => IpcCommand::CallStart,

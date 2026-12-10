@@ -90,6 +90,8 @@ pub struct AppStateSnapshot {
     pub transcript: Vec<TranscriptEntry>,
     #[serde(default)]
     pub surfaces: Vec<A2uiSurface>,
+    #[serde(default)]
+    pub avatar_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

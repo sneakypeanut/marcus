@@ -148,6 +148,11 @@ marcus dispatch "<prompt>"              # Spawn a non-blocking background task
 marcus cancel-task <id>                 # Cancel a running background task
 marcus reset                            # Start a fresh persistent voice session
 marcus cancel-speech                    # Abort active TTS playback
+marcus avatar mode background|floating|toggle  # Switch wallpaper vs click-through floating Marcus
+marcus avatar move --anchor bottom-left|tile   # Move floating Marcus (or --x/--y)
+marcus avatar point-at "<element>" --label "Click here"  # Locate via Qwen3-VL & point on screen
+marcus avatar point --x 0.5 --y 0.5 --label "Here"       # Point at normalized or pixel coordinates
+marcus avatar clear-point               # Clear active on-screen pointer
 see-screen [--full|--monitor DP-1] [q]  # Local Qwen3-VL-8B screen vision
 see-cam [question]                      # Local Qwen3-VL-8B webcam vision (/dev/video0)
 ```

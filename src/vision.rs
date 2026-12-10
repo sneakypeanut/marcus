@@ -174,6 +174,121 @@ pub async fn see_cam(question: &str) -> Result<String> {
     query_vlm(&out_jpg, q).await
 }
 
+/// Capture the full screen (or specified monitor) and ask local Qwen3-VL-8B to locate
+/// a UI element or target on screen, returning normalized `(x, y)` in `0.0..1.0` and a short label.
+pub async fn locate_on_screen(
+    target: &str,
+    monitor: Option<&str>,
+) -> Result<(f32, f32, String)> {
+    let target = target.trim();
+    if target.is_empty() {
+        bail!("point-at requires a description of what to locate on screen");
+    }
+    let envs = desktop_env();
+    let raw_png = temp_file("marcus-locate", "png");
+    let out_jpg = temp_file("marcus-locate", "jpg");
+    let _clean_png = TempCleanup(raw_png.clone());
+    let _clean_jpg = TempCleanup(out_jpg.clone());
+
+    let mut grim = Command::new("grim");
+    for (k, v) in &envs {
+        grim.env(k, v);
+    }
+    let resolved_mon = monitor
+        .map(str::to_string)
+        .or_else(detect_avatar_monitor);
+    if let Some(ref mon) = resolved_mon {
+        grim.args(["-o", mon]);
+    }
+    let status = grim
+        .arg(&raw_png)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .status()
+        .context("failed to run grim")?;
+    if !status.success() {
+        bail!("grim screenshot capture failed ({status})");
+    }
+
+    let ff_status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            &raw_png.to_string_lossy(),
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-q:v",
+            "4",
+            &out_jpg.to_string_lossy(),
+        ])
+        .status()
+        .context("failed to run ffmpeg for locate screenshot resize")?;
+    if !ff_status.success() {
+        bail!("ffmpeg screenshot encode failed ({ff_status})");
+    }
+
+    let prompt = format!(
+        "Locate the exact center on screen of: {target}.\n\
+         Respond with ONLY a single-line JSON object and no markdown or explanation:\n\
+         {{\"x\": <integer 0 to 1000 from left edge>, \"y\": <integer 0 to 1000 from top edge>, \"label\": \"<short 2-5 word callout>\"}}\n\
+         If the element is not visible on screen, respond ONLY with {{\"error\": \"not found\"}}."
+    );
+    let raw = query_vlm(&out_jpg, &prompt).await?;
+    parse_grounding_json(&raw, target)
+}
+
+fn detect_avatar_monitor() -> Option<String> {
+    let cfg_path = dirs::config_dir()?.join("optimus-avatar/config.toml");
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("output") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let name = val.trim().trim_matches('"').trim_matches('\'');
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_grounding_json(raw: &str, fallback_label: &str) -> Result<(f32, f32, String)> {
+    let start = raw
+        .find('{')
+        .with_context(|| format!("vision grounding did not return JSON: {raw}"))?;
+    let end = raw
+        .rfind('}')
+        .with_context(|| format!("vision grounding JSON incomplete: {raw}"))?;
+    let val: Value = serde_json::from_str(&raw[start..=end])
+        .with_context(|| format!("failed to parse vision grounding JSON: {raw}"))?;
+    if let Some(err) = val.get("error").and_then(Value::as_str) {
+        bail!("element not located on screen: {err}");
+    }
+    let x_raw = val
+        .get("x")
+        .and_then(Value::as_f64)
+        .with_context(|| format!("missing numeric x in grounding JSON: {raw}"))? as f32;
+    let y_raw = val
+        .get("y")
+        .and_then(Value::as_f64)
+        .with_context(|| format!("missing numeric y in grounding JSON: {raw}"))? as f32;
+    let nx = if x_raw > 1.0 { x_raw / 1000.0 } else { x_raw }.clamp(0.01, 0.99);
+    let ny = if y_raw > 1.0 { y_raw / 1000.0 } else { y_raw }.clamp(0.01, 0.99);
+    let label = val
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_label)
+        .to_string();
+    Ok((nx, ny, label))
+}
+
 async fn query_vlm(img_path: &Path, prompt: &str) -> Result<String> {
     let bytes = std::fs::read(img_path)
         .with_context(|| format!("failed to read captured image {}", img_path.display()))?;
@@ -259,5 +374,19 @@ mod tests {
         assert!(!full2);
         assert_eq!(mon2.as_deref(), Some("DP-1"));
         assert_eq!(q2, "read title");
+    }
+
+    #[test]
+    fn parses_grounding_json_with_fences_and_normalization() {
+        let (x, y, label) = parse_grounding_json(
+            "```json\n{\"x\": 750, \"y\": 250, \"label\": \"Click Save\"}\n```",
+            "Save",
+        )
+        .unwrap();
+        assert!((x - 0.75).abs() < 1e-4);
+        assert!((y - 0.25).abs() < 1e-4);
+        assert_eq!(label, "Click Save");
+
+        assert!(parse_grounding_json("{\"error\":\"not found\"}", "Save").is_err());
     }
 }
