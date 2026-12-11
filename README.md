@@ -1,20 +1,28 @@
 # Marcus
 
-**100% local, pure-Rust voice, vision, and telephony daemon for [ZeroClaw](https://zeroclaw.net) on Linux / Hyprland (Omarchy).**
+**Voice, vision, and telephony daemon for [ZeroClaw](https://zeroclaw.net) on Linux / Hyprland (Omarchy). Speech and vision run on the machine. The conversational model is DeepSeek.**
 
-Marcus turns your desktop into an always-ready, omniscient local AI assistant — hands-free full-duplex voice calls, local speech-to-speech (no cloud audio), local screen & webcam vision (`Qwen3-VL-8B`), iOS SIP phone calls with live desktop-to-phone handoff, a 3D animated Wayland avatar + click-through overlay HUD, and a single unified `marcus.service` supervisor.
+Marcus is a hands-free desktop assistant: full-duplex voice calls, on-device speech-to-speech (the audio stays on the machine), on-device screen and webcam vision (`Qwen3-VL-8B`), iOS SIP calls with a live handoff to the phone, a 3D Wayland avatar with a click-through overlay, and one `marcus.service` supervisor. Local speech-to-text produces the transcript. ZeroClaw then sends that text, and the text the agent is working with, to the DeepSeek API (`deepseek-flash`). The reply comes back as text and the local TTS speaks it.
 
-| Speaking (Live Call) | Standby (Idle) |
+| | Speaking (Live Call) | Standby (Idle) |
+| :---: | :---: | :---: |
+| Wallpaper | ![Marcus Speaking](docs/marcus-speaking.png) | ![Marcus Standby](docs/marcus-idle.png) |
+| Floating | ![Marcus floating while speaking](docs/marcus-floating-speaking.png) | ![Marcus floating on standby](docs/marcus-floating-idle.png) |
+
+The Omarchy bar plugin is the microphone on the right of the top bar. Left-click opens the card. Right-click toggles the call.
+
+| Bar | Card |
 | :---: | :---: |
-| ![Marcus Speaking](docs/marcus-speaking.png) | ![Marcus Standby](docs/marcus-idle.png) |
+| ![Marcus in the Omarchy bar](docs/marcus-bar.png) | ![Marcus bar card](docs/marcus-bar-card.png) |
 
 ---
 
 ## What Marcus Does
 
-- **100% Local Rust Speech-to-Speech (`zeroclaw-speech`):** Silero VAD v5 (`ort` ONNX) + NVIDIA Parakeet TDT 0.6B v3 (`ort` int8 ONNX) + Qwen3-TTS 1.7B (`libqwen.so` GGML/CUDA) — zero Python/PyTorch, ~3.5 GiB VRAM. Serves OpenAI-Realtime WebSocket (`:8765`) and HTTP TTS (`:8766`) sharing one loaded TTS model.
+- **Conversational model: DeepSeek.** ZeroClaw's answering agents call `deepseek-flash`. The transcript and the agent's working text are sent to the DeepSeek API. Audio and vision frames stay on the machine.
+- **Local speech-to-speech (`zeroclaw-speech`):** Silero VAD v5 (`ort` ONNX) + NVIDIA Parakeet TDT 0.6B v3 (`ort` int8 ONNX) + Qwen3-TTS 1.7B (`libqwen.so` GGML/CUDA) — zero Python/PyTorch, ~3.5 GiB VRAM. Serves OpenAI-Realtime WebSocket (`:8765`) and HTTP TTS (`:8766`) sharing one loaded TTS model.
 - **Low-Latency Full-Duplex Barge-In:** Decoupled LLM SSE → TTS `mpsc` queue with eager first-clause flushing, PipeWire WebRTC acoustic echo cancellation (`module-echo-cancel`), and instant TTS cancellation when you interrupt mid-sentence.
-- **Local Screen & Webcam Vision (`see-screen` / `see-cam`):** Native Rust multicall commands (symlinks to `marcus`) backed by local `Qwen3-VL-8B-Instruct` via `llama-server` (Vulkan/CUDA on `127.0.0.1:8085`). Captures your focused Hyprland window (`grim`), full desktop (`--full`), or `/dev/video0` webcam on demand.
+- **On-device screen and webcam vision (`see-screen` / `see-cam`):** Native Rust multicall commands (symlinks to `marcus`) backed by local `Qwen3-VL-8B-Instruct` via `llama-server` (Vulkan/CUDA on `127.0.0.1:8085`). Captures the focused Hyprland window (`grim`), the full desktop (`--full`), or `/dev/video0`. The frame is read on the machine. The written answer can be included in the text sent to DeepSeek.
 - **Wake Word + Owner Voiceprint Gate:** Pure-Rust DTW wake-word listener (`"Hey Marcus"`) plus WeSpeaker CAM++ ONNX speaker verification so only your voice triggers live turns.
 - **iOS SIP Phone Calls + Warm Handoff:** Native Rust `pjsua` inbound/outbound SIP controller with PipeWire virtual sinks (`zc_remote` / `zc_local`). Call Marcus from your iPhone from anywhere, or say *"transfer this to my phone"* to hand off an active desktop session mid-conversation.
 - **Non-Blocking Background Tasks & Live Dashboard (`:9120`):** Long-running commands, research, and coding tasks run asynchronously while you keep talking; Marcus announces concise results during quiet moments and streams live transcripts + A2UI v1.0 approval/status cards to the dashboard and Omarchy bar widget.
@@ -29,15 +37,16 @@ Marcus turns your desktop into an always-ready, omniscient local AI assistant �
 flowchart LR
     Mic[Mic / PipeWire AEC] --> Voice[marcus daemon]
     iPhone[iOS SIP Client] <--> SIP[marcus sip + pjsua]
-    SIP <--> Speech[zeroclaw-speech :8765 / :8766]
+    SIP <--> Speech[zeroclaw-speech local STT and TTS]
     Voice <--> Speech
     Voice <--> ZC[ZeroClaw Gateway :42617]
-    ZC --> Vision[see-screen / see-cam -> Qwen3-VL-8B :8085]
+    ZC -->|transcript and working text| DS[DeepSeek API deepseek-flash]
+    ZC --> Vision[see-screen / see-cam local Qwen3-VL-8B]
     Voice -- 60Hz Goertzel + Captions --> Avatar[3D Wayland Avatar + Overlay HUD]
     Voice -- SSE + A2UI --> Dash[Dashboard :9120 + Omarchy Bar]
 ```
 
-Everything above runs under a single systemd user service: **`marcus.service`** (`marcus supervise`).
+The processes in that diagram run under one systemd user service, **`marcus.service`** (`marcus supervise`). DeepSeek is the hop off the machine.
 
 ---
 
