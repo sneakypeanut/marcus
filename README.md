@@ -6,7 +6,7 @@ Marcus is a hands-free desktop assistant: full-duplex voice calls, on-device spe
 
 | | Speaking (Live Call) | Standby (Idle) |
 | :---: | :---: | :---: |
-| Wallpaper | ![Marcus Speaking](docs/marcus-speaking.png) | ![Marcus Standby](docs/marcus-idle.png) |
+| Wallpaper | ![Marcus speaking on the wallpaper](docs/marcus-speaking.png) | ![Marcus on standby](docs/marcus-idle.png) |
 | Floating | ![Marcus floating while speaking](docs/marcus-floating-speaking.png) | ![Marcus floating on standby](docs/marcus-floating-idle.png) |
 
 The Omarchy bar plugin is the microphone on the right of the top bar. Left-click opens the card. Right-click toggles the call.
