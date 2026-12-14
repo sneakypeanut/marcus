@@ -107,7 +107,7 @@ fn build_stack_specs() -> Vec<ChildSpec> {
         },
     ];
 
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    if desktop_env().iter().any(|(k, _)| k == "WAYLAND_DISPLAY") {
         specs.push(ChildSpec {
             name: "marcus-avatar",
             bin: local_bin.join("optimus-avatar"),
@@ -118,6 +118,55 @@ fn build_stack_specs() -> Vec<ChildSpec> {
     }
 
     specs
+}
+
+/// Desktop session variables, taken from the environment or, when the service
+/// started before Hyprland exported them, found in `$XDG_RUNTIME_DIR`.
+fn desktop_env() -> Vec<(String, String)> {
+    let mut vars = Vec::new();
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok().or_else(|| {
+        let uid = std::fs::read_to_string("/proc/self/loginuid").ok()?;
+        Some(format!("/run/user/{}", uid.trim()))
+    });
+    let Some(runtime) = runtime else {
+        return vars;
+    };
+    let runtime_dir = PathBuf::from(&runtime);
+    vars.push(("XDG_RUNTIME_DIR".to_string(), runtime.clone()));
+
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok().or_else(|| {
+        let mut sockets: Vec<String> = std::fs::read_dir(&runtime_dir)
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
+            .collect();
+        sockets.sort();
+        sockets.into_iter().next()
+    });
+    if let Some(wayland) = wayland {
+        vars.push(("WAYLAND_DISPLAY".to_string(), wayland));
+    }
+
+    let hyprland = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().or_else(|| {
+        std::fs::read_dir(runtime_dir.join("hypr"))
+            .ok()?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join(".socket.sock").exists())
+            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+            .and_then(|e| e.file_name().into_string().ok())
+    });
+    if let Some(hyprland) = hyprland {
+        vars.push(("HYPRLAND_INSTANCE_SIGNATURE".to_string(), hyprland));
+    }
+
+    let dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().or_else(|| {
+        let bus = runtime_dir.join("bus");
+        bus.exists().then(|| format!("unix:path={}", bus.display()))
+    });
+    if let Some(dbus) = dbus {
+        vars.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), dbus));
+    }
+    vars
 }
 
 pub async fn run_supervisor() -> Result<()> {
@@ -165,6 +214,11 @@ async fn supervise_child(spec: ChildSpec, mut stop: watch::Receiver<bool>) {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        // Read per spawn: Hyprland gets a new signature on every login, and the
+        // agent's shell tools need these to reach the desktop.
+        for (k, v) in desktop_env() {
+            cmd.env(k, v);
+        }
         for (k, v) in &spec.envs {
             cmd.env(k, v);
         }

@@ -21,7 +21,7 @@ The Omarchy bar plugin is the microphone on the right of the top bar. Left-click
 
 - **Conversational model: DeepSeek.** ZeroClaw's answering agents call `deepseek-flash`. The transcript and the agent's working text are sent to the DeepSeek API. Audio and vision frames stay on the machine.
 - **Local speech-to-speech (`zeroclaw-speech`):** Silero VAD v5 (`ort` ONNX) + NVIDIA Parakeet TDT 0.6B v3 (`ort` int8 ONNX) + Qwen3-TTS 1.7B (`libqwen.so` GGML/CUDA) — zero Python/PyTorch, ~3.5 GiB VRAM. Serves OpenAI-Realtime WebSocket (`:8765`) and HTTP TTS (`:8766`) sharing one loaded TTS model.
-- **Low-Latency Full-Duplex Barge-In:** Decoupled LLM SSE → TTS `mpsc` queue with eager first-clause flushing, PipeWire WebRTC acoustic echo cancellation (`module-echo-cancel`), and instant TTS cancellation when you interrupt mid-sentence.
+- **Low-Latency Full-Duplex Barge-In:** Decoupled LLM SSE → TTS `mpsc` queue with eager first-clause flushing and PipeWire WebRTC acoustic echo cancellation (`module-echo-cancel`). Marcus ducks its voice the moment you speak and stops only for a real interruption (a second of speech, or a request that isn't "yeah" or "okay"), then tells the agent what you actually heard. A pause mid-sentence continues the same turn, "are you there?" and "stop" are answered locally, and a desktop call ends after 45 quiet seconds (`[audio] idle_timeout_secs`).
 - **On-device screen and webcam vision (`see-screen` / `see-cam`):** Native Rust multicall commands (symlinks to `marcus`) backed by local `Qwen3-VL-8B-Instruct` via `llama-server` (Vulkan/CUDA on `127.0.0.1:8085`). Captures the focused Hyprland window (`grim`), the full desktop (`--full`), or `/dev/video0`. The frame is read on the machine. The written answer can be included in the text sent to DeepSeek.
 - **Wake Word + Owner Voiceprint Gate:** Pure-Rust DTW wake-word listener (`"Hey Marcus"`) plus WeSpeaker CAM++ ONNX speaker verification so only your voice triggers live turns.
 - **iOS SIP Phone Calls + Warm Handoff:** Native Rust `pjsua` inbound/outbound SIP controller with PipeWire virtual sinks (`zc_remote` / `zc_local`). Call Marcus from your iPhone from anywhere, or say *"transfer this to my phone"* to hand off an active desktop session mid-conversation.
@@ -86,6 +86,32 @@ rustup target add wasm32-wasip2
 ```
 
 Enable `[plugins] enabled = true` and `auto_discover = true` in `~/.zeroclaw/config.toml` and allow loopback egress (`egress_allow_private = ["127.0.0.1"]`) on the seeded `zeroclaw-voice` plugin entry.
+
+Give voice its own lean ZeroClaw agent so the conversation history fits. ZeroClaw caps history at 32,000 tokens unless told otherwise, and a full agent's system prompt alone can exceed that, which drops every earlier turn. Marcus uses `voice_agent = "voice"` by default:
+
+```toml
+[agents.voice]
+model_provider = "deepseek.default"
+risk_profile = "default"
+runtime_profile = "voice"
+skill_bundles = ["omarchy"]
+
+[agents.voice.precheck]
+enabled = false
+
+[runtime_profiles.voice]
+agentic = true
+context_compact_ratio = 0.6
+max_history_messages = 40
+prompt_injection_mode = "compact"
+deferred_builtin_tools = true
+max_tool_result_chars = 3000
+keep_tool_context_turns = 1
+
+# The shell tool clears the environment unless told otherwise.
+[risk_profiles.default]
+shell_env_passthrough = ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "HYPRLAND_INSTANCE_SIGNATURE", "PATH"]
+```
 
 ### 4. Voiceprint & Wake Word Enrollment (Optional)
 
