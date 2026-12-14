@@ -3,7 +3,6 @@ use crate::audio::{
 };
 use crate::config::Config;
 use crate::protocol::{CallSource, CallState, TranscriptRole};
-use crate::speaker::SpeakerGate;
 use crate::state::SharedState;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -351,21 +350,6 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
         cfg.realtime.channels,
     ));
 
-    let mut speaker_gate = match SpeakerGate::from_config(&cfg) {
-        Ok(Some(gate)) => {
-            tracing::info!(
-                threshold = cfg.speaker.threshold,
-                "live speaker verification gate enabled"
-            );
-            Some(gate)
-        }
-        Ok(None) => None,
-        Err(error) => {
-            tracing::warn!(%error, "failed to initialize speaker verification gate; continuing without gate");
-            None
-        }
-    };
-
     state.set_call_state(CallState::Live, Some(CallSource::Desktop), None);
     crate::avatar_telemetry::emit_state("listening", None, None);
     let mut muted = *mute.borrow();
@@ -667,25 +651,15 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
                             &mic_buffer[..count],
                             cfg.realtime.sample_rate,
                         );
-                        if let Some(gate) = speaker_gate.as_mut() {
-                            for chunk in gate.process_chunk(&mic_buffer[..count]) {
-                                ws_sink
-                                    .send(Message::Text(json!({
-                                        "type": "input_audio_buffer.append",
-                                        "audio": STANDARD.encode(&chunk),
-                                    }).to_string().into()))
-                                    .await
-                                    .context("failed sending verified microphone audio to realtime service")?;
-                            }
-                        } else {
-                            ws_sink
-                                .send(Message::Text(json!({
-                                    "type": "input_audio_buffer.append",
-                                    "audio": STANDARD.encode(&mic_buffer[..count]),
-                                }).to_string().into()))
-                                .await
-                                .context("failed sending microphone audio to realtime service")?;
-                        }
+                        // Other voices are filtered per utterance by the speech
+                        // service, so the live audio is never clipped here.
+                        ws_sink
+                            .send(Message::Text(json!({
+                                "type": "input_audio_buffer.append",
+                                "audio": STANDARD.encode(&mic_buffer[..count]),
+                            }).to_string().into()))
+                            .await
+                            .context("failed sending microphone audio to realtime service")?;
                     }
                 }
             }

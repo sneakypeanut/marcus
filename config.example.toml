@@ -41,15 +41,12 @@ saved_defaults_file = "~/.zeroclaw/voice/saved_defaults"
 exclude_prefixes = ["zc_"]
 
 [speaker]
-# Only forward speech matching your enrolled voiceprint (run `zeroclaw-voice enroll` first)
+# Ignore speech that doesn't match your enrolled voiceprint (run `zeroclaw-voice enroll` first)
 enabled = false
 # Cosine similarity threshold (0.55..0.68 typical; higher = stricter)
 threshold = 0.58
 voiceprint_path = "~/.config/zeroclaw-voice/voiceprint.json"
 model_path = "~/.local/share/zeroclaw-voice/models/wespeaker_en_voxceleb_CAM++.onnx"
-window_ms = 1500
-hold_open_ms = 1200
-min_rms = 0.008
 
 [wake_word]
 # Optional pure-Rust wake word listener (run `zeroclaw-voice wake-enroll --phrase "hey claw"` first)

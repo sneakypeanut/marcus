@@ -10,12 +10,11 @@ use ort::session::Session;
 use ort::value::TensorRef;
 use rustfft::{FftPlanner, num_complex::Complex};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -280,9 +279,8 @@ impl SpeakerEmbedder {
                 model_path.display()
             );
         }
-        let env = ort::init()
-            .build()
-            .map_err(|e| anyhow!("ort environment init failed: {e}"))?;
+        // ort allows one environment per process; share it with VAD and STT.
+        let env = crate::speech::shared_ort_env()?;
         let session = Session::builder(&env)
             .map_err(|e| anyhow!("ort session builder failed: {e}"))?
             .with_intra_threads(2)
@@ -311,26 +309,16 @@ impl SpeakerEmbedder {
     }
 }
 
-/// Live speaker verification gate: only forwards mic PCM to the realtime WS
-/// when the active speaker matches the enrolled voiceprint.
-pub struct SpeakerGate {
-    embedder: Arc<SpeakerEmbedder>,
+/// Checks whole utterances against the enrolled voiceprint, so speech from
+/// other people in the room never reaches the agent. Checking complete
+/// utterances, instead of gating the live audio, never clips the owner's words.
+pub struct OwnerCheck {
+    embedder: SpeakerEmbedder,
     voiceprint: Vec<f32>,
-    threshold: f32,
-    min_rms: f32,
-    window_samples: usize,
-    eval_stride_samples: usize,
-    preroll_max_bytes: usize,
-    hold_open: Duration,
-    ring: VecDeque<f32>,
-    preroll: VecDeque<Vec<u8>>,
-    preroll_bytes: usize,
-    samples_since_eval: usize,
-    open_until: Option<Instant>,
-    last_score: f32,
+    pub threshold: f32,
 }
 
-impl SpeakerGate {
+impl OwnerCheck {
     pub fn from_config(cfg: &Config) -> Result<Option<Self>> {
         if !cfg.speaker.enabled {
             return Ok(None);
@@ -343,123 +331,16 @@ impl SpeakerGate {
             );
             return Ok(None);
         }
-        let vp = Voiceprint::load(&vp_path)?;
-        let embedder = Arc::new(SpeakerEmbedder::load(&cfg.speaker_model_path())?);
-        Ok(Some(Self::new(
-            embedder,
-            vp.embedding,
-            cfg.speaker.threshold,
-            cfg.speaker.min_rms,
-            cfg.speaker.window_ms,
-            cfg.speaker.hold_open_ms,
-        )))
+        Ok(Some(Self {
+            embedder: SpeakerEmbedder::load(&cfg.speaker_model_path())?,
+            voiceprint: Voiceprint::load(&vp_path)?.embedding,
+            threshold: cfg.speaker.threshold,
+        }))
     }
 
-    pub fn new(
-        embedder: Arc<SpeakerEmbedder>,
-        voiceprint: Vec<f32>,
-        threshold: f32,
-        min_rms: f32,
-        window_ms: u32,
-        hold_open_ms: u64,
-    ) -> Self {
-        let window_samples = ((window_ms.max(500) as usize) * SAMPLE_RATE) / 1000;
-        let eval_stride_samples = (400 * SAMPLE_RATE) / 1000; // re-score every 400 ms of speech
-        let preroll_max_bytes = (600 * SAMPLE_RATE * 2) / 1000; // ~600 ms pre-roll
-        Self {
-            embedder,
-            voiceprint,
-            threshold,
-            min_rms,
-            window_samples,
-            eval_stride_samples,
-            preroll_max_bytes,
-            hold_open: Duration::from_millis(hold_open_ms),
-            ring: VecDeque::with_capacity(window_samples + 1024),
-            preroll: VecDeque::new(),
-            preroll_bytes: 0,
-            samples_since_eval: 0,
-            open_until: None,
-            last_score: 0.0,
-        }
-    }
-
-    pub fn last_score(&self) -> f32 {
-        self.last_score
-    }
-
-    /// Feed a raw 16kHz s16le mic chunk. Returns 0 or more PCM chunks to forward
-    /// to the realtime WebSocket (including flushed pre-roll when the gate opens).
-    pub fn process_chunk(&mut self, pcm: &[u8]) -> Vec<Vec<u8>> {
-        let now = Instant::now();
-        let samples = pcm16le_to_f32(pcm);
-        let energy = rms_energy(&samples);
-        let is_speech = energy >= self.min_rms;
-
-        if is_speech {
-            for s in &samples {
-                if self.ring.len() >= self.window_samples {
-                    self.ring.pop_front();
-                }
-                self.ring.push_back(*s);
-            }
-            self.samples_since_eval += samples.len();
-        }
-
-        let min_eval_samples = (SAMPLE_RATE * 600) / 1000; // need at least 0.6s of speech
-        if is_speech
-            && self.ring.len() >= min_eval_samples
-            && self.samples_since_eval >= self.eval_stride_samples
-        {
-            self.samples_since_eval = 0;
-            let window: Vec<f32> = self.ring.iter().copied().collect();
-            match self.embedder.embed(&window) {
-                Ok(emb) => {
-                    let score = cosine_similarity(&emb, &self.voiceprint);
-                    self.last_score = score;
-                    if score >= self.threshold {
-                        self.open_until = Some(now + self.hold_open);
-                        tracing::debug!(score = format_args!("{score:.3}"), "speaker verified");
-                    } else {
-                        // Drop buffered pre-roll from rejected speakers so it cannot leak
-                        // into the realtime WS when the enrolled owner speaks next.
-                        self.preroll.clear();
-                        self.preroll_bytes = 0;
-                        tracing::debug!(
-                            score = format_args!("{score:.3}"),
-                            threshold = format_args!("{:.3}", self.threshold),
-                            "speaker gate rejected non-owner voice"
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::debug!("speaker embedding skipped: {err:#}");
-                }
-            }
-        }
-
-        let is_open = self.open_until.is_some_and(|until| now <= until);
-        if is_open {
-            let mut out = Vec::with_capacity(self.preroll.len() + 1);
-            while let Some(chunk) = self.preroll.pop_front() {
-                out.push(chunk);
-            }
-            self.preroll_bytes = 0;
-            out.push(pcm.to_vec());
-            out
-        } else {
-            // Hold a short pre-roll so the first syllable isn't clipped once verified.
-            self.preroll_bytes += pcm.len();
-            self.preroll.push_back(pcm.to_vec());
-            while self.preroll_bytes > self.preroll_max_bytes {
-                if let Some(old) = self.preroll.pop_front() {
-                    self.preroll_bytes = self.preroll_bytes.saturating_sub(old.len());
-                } else {
-                    break;
-                }
-            }
-            Vec::new()
-        }
+    /// Cosine similarity between the utterance and the owner's voiceprint.
+    pub fn score(&self, samples: &[f32]) -> Result<f32> {
+        Ok(cosine_similarity(&self.embedder.embed(samples)?, &self.voiceprint))
     }
 }
 

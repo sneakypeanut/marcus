@@ -1,6 +1,6 @@
 //! HTTP OpenAI TTS server (`:8766`) and OpenAI Realtime WebSocket server (`:8765`).
 
-use crate::speaker::pcm16le_to_f32;
+use crate::speaker::{OwnerCheck, pcm16le_to_f32};
 use crate::speech::stt::ParakeetStt;
 use crate::speech::tts::{OUTPUT_SAMPLE_RATE, QwenTts, encode_audio};
 use crate::speech::vad::{SileroVad, VadConfig, VadEvent, VadSegmenter};
@@ -172,6 +172,8 @@ async fn handle_realtime_upgrade(
 const MERGE_WINDOW: Duration = Duration::from_millis(2500);
 /// Extra wait before answering an utterance that sounds unfinished.
 const INCOMPLETE_GRACE: Duration = Duration::from_millis(900);
+/// One second of 16 kHz audio: the shortest utterance worth a speaker check.
+const MIN_SPEAKER_CHECK_SAMPLES: usize = 16_000;
 /// Spoken sentences per reply before the rest is left to the viewer.
 const MAX_SPOKEN_SENTENCES: usize = 4;
 /// TTS deltas are 16 kHz mono PCM16.
@@ -369,6 +371,21 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
     };
     let mut segmenter = VadSegmenter::new(vad, VadConfig::default());
     let session: Session = Arc::new(Mutex::new(SessionState::default()));
+    // Read per call so a fresh `marcus enroll` applies without a restart.
+    let owner: Arc<Option<OwnerCheck>> = Arc::new(
+        tokio::task::spawn_blocking(|| {
+            crate::config::Config::load(None).and_then(|cfg| OwnerCheck::from_config(&cfg))
+        })
+        .await
+        .unwrap_or_else(|err| Err(anyhow::anyhow!("speaker check task panicked: {err}")))
+        .unwrap_or_else(|err| {
+            warn!(error = %format!("{err:#}"), "speaker check unavailable; accepting every voice");
+            None
+        }),
+    );
+    if let Some(check) = owner.as_ref() {
+        info!(threshold = check.threshold, "speaker check enabled for this call");
+    }
 
     while let Some(msg) = ws_rx.next().await {
         let msg = match msg {
@@ -421,14 +438,30 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
                                     }
                                 }
                                 VadEvent::SpeechConfirmed => {
-                                    // A second of speech over a reply is a real interruption.
-                                    let mut s = session.lock().unwrap();
-                                    barge_in(&mut s, &out_tx);
-                                    if let Some(active) = s.active.clone()
-                                        && active.audio_started.load(Ordering::SeqCst)
-                                    {
-                                        cancel_turn(&active, true, &mut s, &out_tx);
-                                    }
+                                    // A second of the owner's speech over a reply is a real
+                                    // interruption; someone else talking is not.
+                                    let audio = segmenter.current_utterance().to_vec();
+                                    let owner = Arc::clone(&owner);
+                                    let sess = Arc::clone(&session);
+                                    let tx = out_tx.clone();
+                                    tokio::spawn(async move {
+                                        let is_owner = tokio::task::spawn_blocking(move || match owner.as_ref() {
+                                            Some(check) => check.score(&audio).map_or(true, |score| score >= check.threshold),
+                                            None => true,
+                                        })
+                                        .await
+                                        .unwrap_or(true);
+                                        if !is_owner {
+                                            return;
+                                        }
+                                        let mut s = sess.lock().unwrap();
+                                        barge_in(&mut s, &tx);
+                                        if let Some(active) = s.active.clone()
+                                            && active.audio_started.load(Ordering::SeqCst)
+                                        {
+                                            cancel_turn(&active, true, &mut s, &tx);
+                                        }
+                                    });
                                 }
                                 VadEvent::SpeechStopped(utterance) => {
                                     let _ = out_tx
@@ -445,10 +478,11 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
                                     };
                                     let st = Arc::clone(&state);
                                     let sess = Arc::clone(&session);
+                                    let owner = Arc::clone(&owner);
                                     let tx = out_tx.clone();
                                     tokio::spawn(async move {
                                         if let Err(err) =
-                                            run_turn(st, sess, turn.clone(), tx.clone()).await
+                                            run_turn(st, sess, owner, turn.clone(), tx.clone()).await
                                             && !turn.is_cancelled()
                                         {
                                             warn!(error = %err, "realtime turn failed");
@@ -502,10 +536,22 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
 async fn run_turn(
     state: Arc<SpeechAppState>,
     session: Session,
+    owner: Arc<Option<OwnerCheck>>,
     turn: Turn,
     out_tx: mpsc::Sender<String>,
 ) -> Result<()> {
     let t_turn = Instant::now();
+
+    // Score the speaker alongside STT. Very short utterances give unreliable
+    // embeddings, so they are accepted.
+    let owner_score = (owner.is_some() && turn.utterance.len() >= MIN_SPEAKER_CHECK_SAMPLES).then(|| {
+        let owner = Arc::clone(&owner);
+        let audio = Arc::clone(&turn.utterance);
+        tokio::task::spawn_blocking(move || match owner.as_ref() {
+            Some(check) => check.score(&audio),
+            None => Ok(1.0),
+        })
+    });
 
     // 1. STT (Parakeet TDT ONNX)
     let stt = Arc::clone(&state.stt);
@@ -531,6 +577,16 @@ async fn run_turn(
     if is_for_another_assistant(&transcript) {
         info!(transcript = %transcript, "ignoring speech addressed to another assistant");
         return Ok(());
+    }
+    if let (Some(task), Some(check)) = (owner_score, owner.as_ref()) {
+        match task.await.context("speaker check task panicked")? {
+            Ok(score) if score < check.threshold => {
+                info!(score, threshold = check.threshold, transcript = %transcript, "ignoring speech from someone else");
+                return Ok(());
+            }
+            Ok(score) => info!(score, "speaker verified"),
+            Err(err) => warn!(error = %format!("{err:#}"), "speaker check failed; accepting utterance"),
+        }
     }
     *turn.transcript.lock().unwrap() = transcript.clone();
     // Live caption only; the transcript is logged once the turn commits.

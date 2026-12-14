@@ -165,6 +165,11 @@ impl VadSegmenter {
         self.utterance.clear();
     }
 
+    /// Audio of the utterance in progress (empty between utterances).
+    pub fn current_utterance(&self) -> &[f32] {
+        &self.utterance
+    }
+
     /// Feed arbitrary-length 16 kHz mono f32 samples and collect any VAD transitions.
     pub fn push(&mut self, samples: &[f32]) -> Result<Vec<VadEvent>> {
         self.pending_pcm.extend_from_slice(samples);

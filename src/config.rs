@@ -63,7 +63,7 @@ pub struct AudioConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpeakerConfig {
-    /// Enable live speaker-verification gate (drops non-owner voices before reaching realtime WS)
+    /// Ignore utterances that don't match the enrolled voiceprint
     pub enabled: bool,
     /// Cosine similarity threshold (0.0..=1.0). Higher = stricter (0.55..0.68 typical).
     pub threshold: f32,
@@ -71,12 +71,6 @@ pub struct SpeakerConfig {
     pub voiceprint_path: String,
     /// Path to WeSpeaker CAM++ ONNX model (auto-downloaded by `marcus enroll` if absent)
     pub model_path: String,
-    /// Rolling audio window in milliseconds used to score each utterance
-    pub window_ms: u32,
-    /// Keep gate open for this many ms after a verified match so pauses don't clip words
-    pub hold_open_ms: u64,
-    /// Minimum RMS energy (0.0..=1.0) to treat audio as speech rather than silence
-    pub min_rms: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,10 +205,6 @@ impl Default for SpeakerConfig {
             voiceprint_path: "~/.config/zeroclaw-voice/voiceprint.json".to_string(),
             model_path: "~/.local/share/zeroclaw-voice/models/wespeaker_en_voxceleb_CAM++.onnx"
                 .to_string(),
-            window_ms: 1500,
-            // Long holds let other voices in the room through after the owner speaks.
-            hold_open_ms: 1200,
-            min_rms: 0.008,
         }
     }
 }
