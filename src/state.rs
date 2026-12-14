@@ -28,6 +28,9 @@ struct StateInner {
     transcript: Vec<TranscriptEntry>,
     surfaces: HashMap<String, A2uiSurface>,
     surface_order: Vec<String>,
+    /// Things the voice agent should learn on its next turn, such as finished
+    /// background tasks, because they happened outside its session.
+    voice_notes: Vec<String>,
 }
 
 impl SharedState {
@@ -44,6 +47,7 @@ impl SharedState {
                 transcript: Vec::new(),
                 surfaces: HashMap::new(),
                 surface_order: Vec::new(),
+                voice_notes: Vec::new(),
             })),
             events,
             transcript_path,
@@ -86,6 +90,20 @@ impl SharedState {
             avatar_mode: crate::avatar_telemetry::current_display_mode(),
             captions_enabled: crate::avatar_telemetry::current_captions_enabled(),
         }
+    }
+
+    pub fn push_voice_note(&self, note: String) {
+        let mut g = self.inner.write().unwrap();
+        g.voice_notes.push(note);
+        // Only recent context is useful; keep the next prompt short.
+        if g.voice_notes.len() > 5 {
+            let drain = g.voice_notes.len() - 5;
+            g.voice_notes.drain(0..drain);
+        }
+    }
+
+    pub fn take_voice_notes(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.write().unwrap().voice_notes)
     }
 
     pub fn voice_session_id(&self) -> String {

@@ -163,6 +163,7 @@ async fn run_task(
     );
 
     let session_id = format!("task-{id}");
+    let prompt = with_recent_conversation(&pool.state, &prompt);
     let agent = pool.agent.clone();
     let gateway = pool.gateway.clone();
     let pool_ev = pool.clone();
@@ -334,12 +335,58 @@ fn finish(
             Some(id.to_string()),
         );
     }
+    // The voice agent runs in its own session and never sees the task, so tell
+    // it on its next turn; otherwise "what did it find?" gets "I don't know".
+    let detail = pool
+        .state
+        .get_task(id)
+        .map(|t| clip(&crate::sanitize_for_speech(&t.output), 800))
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| spoken.clone());
+    let prompt = pool
+        .state
+        .get_task(id)
+        .map(|t| clip(&t.prompt, 120))
+        .unwrap_or_default();
+    pool.state.push_voice_note(match status {
+        TaskStatus::Failed => format!("Background task \"{prompt}\" failed: {spoken}"),
+        _ => format!("Background task \"{prompt}\" finished: {detail}"),
+    });
     if announce {
         pool.state.emit(DaemonEvent::ProactiveAnnouncement {
             task_id: id.to_string(),
             text: spoken,
         });
     }
+}
+
+/// Background tasks start in a fresh session, so give them the last few spoken
+/// turns; "do that for the other one" otherwise means nothing to the worker.
+fn with_recent_conversation(state: &SharedState, prompt: &str) -> String {
+    let recent: Vec<String> = state
+        .snapshot()
+        .transcript
+        .iter()
+        .rev()
+        .filter(|e| e.task_id.is_none())
+        .filter(|e| matches!(e.role, TranscriptRole::User | TranscriptRole::Assistant))
+        .take(6)
+        .map(|e| {
+            let who = if e.role == TranscriptRole::User { "User" } else { "Marcus" };
+            format!("{who}: {}", clip(&e.content, 300))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let context = if recent.is_empty() {
+        String::new()
+    } else {
+        format!("Recent voice conversation, for context:\n{}\n\n", recent.join("\n"))
+    };
+    format!(
+        "{context}Task: {prompt}\n\nFinish with one or two plain sentences that can be read aloud, with no markdown, emoji, or IDs."
+    )
 }
 
 fn normalize_prompt_key(raw: &str) -> String {

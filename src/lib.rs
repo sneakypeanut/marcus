@@ -62,7 +62,7 @@ pub fn sanitize_for_speech(raw: &str) -> String {
             .split_whitespace()
             .filter(|tok| {
                 let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | ',' | '.'));
-                !(t.starts_with("https://") || t.starts_with("http://"))
+                !(t.starts_with("https://") || t.starts_with("http://") || looks_like_id(t))
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -74,6 +74,15 @@ pub fn sanitize_for_speech(raw: &str) -> String {
         }
     }
     out
+}
+
+/// UUIDs and hashes such as `f7ca6294-…` or `a3fc4bb`, which are noise when spoken.
+/// Both a hex letter and a digit are required, so dates and phone numbers stay.
+fn looks_like_id(token: &str) -> bool {
+    token.chars().count() >= 7
+        && token.chars().all(|c| c.is_ascii_hexdigit() || c == '-' || c == '…')
+        && token.chars().any(|c| c.is_ascii_digit())
+        && token.chars().any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'))
 }
 
 fn strip_markdown_links(input: &str) -> String {

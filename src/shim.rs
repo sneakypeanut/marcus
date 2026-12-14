@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -141,22 +141,42 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
         if running.is_empty() {
             String::new()
         } else {
-            format!(" Active background tasks: {}. Do NOT re-dispatch a task that is already active.", running.join("; "))
+            format!(" Active background tasks: {}. Do not dispatch these again.", running.join("; "))
         }
     };
+    if let Some(reply) = local_intent(&app, &user) {
+        if source == CallSource::Desktop {
+            // Keep the agent's view of the conversation in step.
+            app.state
+                .push_voice_note(format!("The user said \"{user}\" and Marcus replied \"{reply}\"."));
+        } else {
+            app.state
+                .append_transcript(source, TranscriptRole::Assistant, reply.clone(), None);
+        }
+        return completion_response(&app, body.stream, &reply);
+    }
+    // Voice rules live in the agent's system prompt (SOUL.md); the per-turn
+    // tag only marks the surface and carries what changed since the last turn.
+    let mut notes = app.state.take_voice_notes();
+    // The speech service sends what the user heard of an interrupted reply as
+    // a system message alongside the transcript.
+    notes.extend(
+        body.messages
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+            .filter_map(|m| m.get("content").and_then(Value::as_str))
+            .map(str::to_string),
+    );
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" Since your last reply: {}", notes.join(" "))
+    };
     let prompt = match source {
-        CallSource::Desktop => format!(
-            "[DESKTOP LIVE CALL — Always reply immediately in 1-2 short spoken sentences with plain speech only (no emojis or markdown) and NEVER block the live call with slow work. \
-            Call tools SILENTLY FIRST without announcing them beforehand, wait for the tool result, then confirm concisely ONCE. \
-            For ANY shell command, file edit, web research, system check, or multi-step task, immediately call `zeroclaw_voice` with `action: \"dispatch\"` and `prompt` (it runs asynchronously in the background and speaks an update when finished) — then reply at once confirming you started it. \
-            If the user asks to stop, cancel, or kill background work, immediately call `zeroclaw_voice` with `action: \"cancel_task\"` (and optional `task_id`, or omit for all). \
-            Use `zeroclaw_voice` with `action: \"delegate_code\"` only to open a visible coding terminal, `launch_app` (`omarchy-launch-terminal`, `citrix-sandbox`, `omarchy-launch-browser`, or `ladybird`), `show_a2ui`, `handoff_phone`, `hangup`, or `status`. \
-            If the user asks to float, go to the background, switch wallpaper versus floating, or toggle how you appear on screen, immediately call `zeroclaw_voice` with `action: \"avatar_mode\"` and `mode` of `floating`, `background`, or `toggle`. Say the mode only after that tool result. \
-            If `zeroclaw_voice` is unavailable, you may append fallback tags: [[DISPATCH: <task>]], [[LAUNCH: omarchy-launch-terminal]], [[CODE: <task>]], [[HANDOFF_PHONE]], [[HANGUP]], or [[AVATAR: floating|background|toggle]].{active_summary}] {user}"
-        ),
-        CallSource::Phone => format!(
-            "[PHONE CALL — If the user asks to switch the desktop avatar between background and floating, call zeroclaw_voice action avatar_mode with mode floating, background, or toggle before you answer.] {user}"
-        ),
+        CallSource::Desktop => format!("[DESKTOP LIVE CALL{active_summary}{notes}] {user}"),
+        CallSource::Phone => format!("[PHONE CALL{active_summary}{notes}] {user}"),
     };
     let agent = app.cfg.gateway.voice_agent.clone();
     let session = app.state.voice_session_id();
@@ -178,6 +198,9 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
             let mut full = String::new();
             let mut failure: Option<String> = None;
             let mut directive_filter = DirectiveStreamFilter::default();
+            // Text held back until we know whether a tool call follows it.
+            let mut held = String::new();
+            let mut held_since: Option<Instant> = None;
             let tx_chunk = tx.clone();
             let model_chunk = model.clone();
             let approver = if source == CallSource::Desktop {
@@ -188,7 +211,7 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
             } else {
                 None
             };
-            let turn =
+            let gateway_turn =
                 app_clone
                     .gateway
                     .send_turn_with_approval(&agent, &session, &prompt, approver.as_ref(), |ev| {
@@ -199,20 +222,29 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                                     execute_directive(&app_clone, source, d);
                                 }
                                 if !spoken.is_empty() {
-                                    full.push_str(&spoken);
-                                    let frame = sse_chunk(
-                                        &model_chunk,
-                                        created,
-                                        json!({"content": spoken}),
-                                        None,
-                                    );
-                                    let _ = tx_chunk.try_send(Ok(frame));
+                                    held.push_str(&spoken);
+                                    let since = *held_since.get_or_insert_with(Instant::now);
+                                    // A reply still streaming after the hold window is the
+                                    // answer, not narration before a tool; speak it.
+                                    if since.elapsed() >= NARRATION_HOLD {
+                                        full.push_str(&held);
+                                        let frame = sse_chunk(
+                                            &model_chunk,
+                                            created,
+                                            json!({"content": std::mem::take(&mut held)}),
+                                            None,
+                                        );
+                                        let _ = tx_chunk.try_send(Ok(frame));
+                                    }
                                 }
                             }
                             GatewayEvent::ApprovalRequired(text) | GatewayEvent::Error(text) => {
                                 failure = Some(text);
                             }
                             GatewayEvent::Tool { name, detail } => {
+                                // "Let me check..." right before a tool is not worth speaking.
+                                held.clear();
+                                held_since = None;
                                 crate::avatar_telemetry::emit_state("tool", None, Some(&name));
                                 let line = if detail.is_empty() {
                                     name
@@ -237,6 +269,7 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                                 for d in directives {
                                     execute_directive(&app_clone, source, d);
                                 }
+                                let tail = std::mem::take(&mut held) + &tail;
                                 if !tail.is_empty() {
                                     full.push_str(&tail);
                                     let frame = sse_chunk(
@@ -249,8 +282,23 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                                 }
                             }
                         }
-                    })
-                    .await;
+                    });
+            // The speech service drops the request when the user interrupts or
+            // keeps talking. Dropping the gateway turn closes its socket, so the
+            // abandoned turn stops instead of running tools nobody asked for.
+            let turn = tokio::select! {
+                result = gateway_turn => result,
+                _ = tx.closed() => {
+                    tracing::info!("speech client went away; dropped the agent turn");
+                    let restore = match app_clone.state.snapshot().call_state {
+                        crate::protocol::CallState::Live => "listening",
+                        crate::protocol::CallState::Muted => "muted",
+                        _ => "idle",
+                    };
+                    crate::avatar_telemetry::emit_state(restore, None, None);
+                    return;
+                }
+            };
             if let Err(err) = turn {
                 let restore = match app_clone.state.snapshot().call_state {
                     crate::protocol::CallState::Live => "listening",
@@ -258,7 +306,7 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                     _ => "idle",
                 };
                 crate::avatar_telemetry::emit_state(restore, None, None);
-                let msg = format!("Sorry, I could not reach my agent just now. {err}");
+                let msg = spoken_failure(&err.to_string());
                 full.push_str(&msg);
                 let _ = tx
                     .send(Ok(sse_chunk(
@@ -275,11 +323,7 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                     _ => "idle",
                 };
                 crate::avatar_telemetry::emit_state(restore, None, None);
-                let msg = if text.starts_with("That needs approval") {
-                    text
-                } else {
-                    "Sorry, I hit an error reaching my agent.".to_string()
-                };
+                let msg = spoken_failure(&text);
                 full.push_str(&msg);
                 let _ = tx
                     .send(Ok(sse_chunk(
@@ -335,13 +379,9 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
         )
         .await;
     let answer = if let Err(err) = turn {
-        format!("Sorry, I could not reach my agent just now. {err}")
+        spoken_failure(&err.to_string())
     } else if let Some(text) = failure {
-        if text.starts_with("That needs approval") {
-            text
-        } else {
-            "Sorry, I hit an error reaching my agent.".to_string()
-        }
+        spoken_failure(&text)
     } else {
         parts.concat()
     };
@@ -351,6 +391,90 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
     }
     completion_response(&app, false, &answer)
 }
+
+/// One plain spoken sentence saying what went wrong, instead of a generic
+/// apology or a raw error string read aloud.
+fn spoken_failure(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if error.starts_with("That needs approval") {
+        "That needs your approval. Check the popup on your screen.".to_string()
+    } else if lower.contains("timed out") {
+        "ZeroClaw took too long to answer. Try again in a moment.".to_string()
+    } else if lower.contains("connect") || lower.contains("refused") || lower.contains("closed the socket") {
+        "I can't reach ZeroClaw right now. It may be restarting.".to_string()
+    } else if lower.contains("rate") || lower.contains("too many") {
+        "I hit my hourly action limit, so I can't do that right now.".to_string()
+    } else if lower.contains("quota") || lower.contains("402") || lower.contains("insufficient") {
+        "The DeepSeek account is out of credit or quota.".to_string()
+    } else {
+        "Something went wrong on my side, so I didn't do it. Check the viewer for details.".to_string()
+    }
+}
+
+/// Short, unambiguous commands handled without the agent: they are instant and
+/// do not depend on the model choosing the right tool.
+fn local_intent(app: &App, text: &str) -> Option<String> {
+    let norm: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let words: Vec<&str> = norm
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "marcus" | "please" | "can" | "could" | "you" | "now" | "hey" | "okay" | "ok"))
+        .collect();
+    if words.is_empty() || words.len() > 6 {
+        return None;
+    }
+    let phrase = words.join(" ");
+    let mode = match phrase.as_str() {
+        "float" | "go floating" | "float on screen" | "float on my screen" | "switch to floating"
+        | "floating mode" | "come out" | "come out of the background" => Some("floating"),
+        "go to the background" | "go back to the background" | "go background" | "background mode"
+        | "switch to background" | "back to the wallpaper" | "go back to the wallpaper" => Some("background"),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        return Some(match crate::avatar_telemetry::send_display_mode(mode) {
+            Ok(next) => format!("Okay, I'm in {next} mode now."),
+            Err(err) => {
+                tracing::warn!("local avatar mode failed: {err:#}");
+                "I couldn't switch modes. The avatar isn't responding.".to_string()
+            }
+        });
+    }
+    let captions = match phrase.as_str() {
+        "captions on" | "turn on captions" | "turn captions on" | "show captions" | "show the captions" => Some("on"),
+        "captions off" | "turn off captions" | "turn captions off" | "hide captions" | "hide the captions" => Some("off"),
+        _ => None,
+    };
+    if let Some(captions) = captions {
+        return Some(match crate::avatar_telemetry::send_captions(captions) {
+            Ok(true) => "Captions are on.".to_string(),
+            Ok(false) => "Captions are off.".to_string(),
+            Err(err) => {
+                tracing::warn!("local captions toggle failed: {err:#}");
+                "I couldn't change the captions.".to_string()
+            }
+        });
+    }
+    if matches!(
+        phrase.as_str(),
+        "cancel all tasks" | "cancel the tasks" | "cancel background tasks" | "stop all tasks"
+            | "stop the background tasks" | "cancel the background task" | "stop the background task"
+    ) {
+        let count = app.workers.cancel_all();
+        return Some(match count {
+            0 => "There's nothing running in the background.".to_string(),
+            1 => "Cancelled the background task.".to_string(),
+            n => format!("Cancelled {n} background tasks."),
+        });
+    }
+    None
+}
+
+/// How long streamed text is held back in case a tool call follows it.
+const NARRATION_HOLD: Duration = Duration::from_millis(1200);
 
 fn now_secs() -> u64 {
     SystemTime::now()
