@@ -52,6 +52,9 @@ pub struct AudioConfig {
     /// Half-duplex echo guard tail in milliseconds after TTS playback stops
     /// (prevents Bluetooth speaker latency from leaking back into USB mics; 0 disables).
     pub echo_guard_ms: u64,
+    /// End a desktop call after this many seconds with no speech or reply, so
+    /// room audio stops reaching the agent (0 keeps calls open).
+    pub idle_timeout_secs: u64,
     pub call_lock_file: String,
     pub saved_defaults_file: String,
     pub exclude_prefixes: Vec<String>,
@@ -192,6 +195,7 @@ impl Default for AudioConfig {
         Self {
             echo_cancel: true,
             echo_guard_ms: 0,
+            idle_timeout_secs: 45,
             call_lock_file: "~/.zeroclaw/voice/call.lock".to_string(),
             saved_defaults_file: "~/.zeroclaw/voice/saved_defaults".to_string(),
             exclude_prefixes: vec!["zc_".to_string()],
@@ -208,7 +212,8 @@ impl Default for SpeakerConfig {
             model_path: "~/.local/share/zeroclaw-voice/models/wespeaker_en_voxceleb_CAM++.onnx"
                 .to_string(),
             window_ms: 1500,
-            hold_open_ms: 2500,
+            // Long holds let other voices in the room through after the owner speaks.
+            hold_open_ms: 1200,
             min_rms: 0.008,
         }
     }

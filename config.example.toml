@@ -9,7 +9,7 @@ token_file = "~/.zeroclaw/voice/token"
 # Fast conversational front-end agent alias (no blocking tool loops)
 voice_agent = "voice"
 # Persistent session ID for live voice conversations
-voice_session_id = "voice-live"
+voice_session_id = "marcus-voice"
 # Background worker agent alias (full powers for async commands/tasks)
 worker_agent = "omarchy"
 
@@ -31,6 +31,8 @@ channels = 1
 [audio]
 # Enable PipeWire WebRTC acoustic echo cancellation (recommended for speakers + headphones)
 echo_cancel = true
+# End a desktop call after this many quiet seconds (0 keeps it open)
+idle_timeout_secs = 45
 # Lock file shared with SIP phone calls (flock)
 call_lock_file = "~/.zeroclaw/voice/call.lock"
 # Pre-call default audio devices file written by SIP handler
@@ -46,7 +48,7 @@ threshold = 0.58
 voiceprint_path = "~/.config/zeroclaw-voice/voiceprint.json"
 model_path = "~/.local/share/zeroclaw-voice/models/wespeaker_en_voxceleb_CAM++.onnx"
 window_ms = 1500
-hold_open_ms = 2500
+hold_open_ms = 1200
 min_rms = 0.008
 
 [wake_word]

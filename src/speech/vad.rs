@@ -97,6 +97,8 @@ impl SileroVad {
 #[derive(Debug, Clone)]
 pub enum VadEvent {
     SpeechStarted,
+    /// Speech has lasted `confirm_chunks`, long enough to be a real interruption.
+    SpeechConfirmed,
     SpeechStopped(Vec<f32>),
 }
 
@@ -105,6 +107,7 @@ pub struct VadConfig {
     pub start_threshold: f32,
     pub end_threshold: f32,
     pub min_speech_chunks: usize,
+    pub confirm_chunks: usize,
     pub min_silence_chunks: usize,
     pub pre_roll_chunks: usize,
     pub max_utterance_chunks: usize,
@@ -115,7 +118,8 @@ impl Default for VadConfig {
         Self {
             start_threshold: 0.60,
             end_threshold: 0.40,
-            min_speech_chunks: 4,    // ~128 ms for faster speech start & barge-in
+            min_speech_chunks: 4,    // ~128 ms: duck playback on the first syllable
+            confirm_chunks: 31,      // ~1 s of speech: cut the reply even before the transcript
             min_silence_chunks: 18,  // ~576 ms balanced endpointing (avoids mid-sentence splits)
             pre_roll_chunks: 8,      // ~256 ms
             max_utterance_chunks: 938, // ~30 s
@@ -198,6 +202,9 @@ impl VadSegmenter {
                     if !self.speech_emitted && self.speech_chunks >= self.cfg.min_speech_chunks {
                         self.speech_emitted = true;
                         events.push(VadEvent::SpeechStarted);
+                    }
+                    if self.speech_emitted && self.speech_chunks == self.cfg.confirm_chunks {
+                        events.push(VadEvent::SpeechConfirmed);
                     }
                 } else {
                     self.silence_chunks += 1;

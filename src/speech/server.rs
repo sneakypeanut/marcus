@@ -17,10 +17,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
-use tokio::sync::{Semaphore, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tracing::{info, warn};
 
 pub struct SpeechAppState {
@@ -167,6 +167,165 @@ async fn handle_realtime_upgrade(
     ws.on_upgrade(move |socket| run_realtime_session(socket, state))
 }
 
+/// New speech that starts this soon after the previous utterance, before Marcus
+/// has said anything, continues that utterance instead of starting a new turn.
+const MERGE_WINDOW: Duration = Duration::from_millis(2500);
+/// Extra wait before answering an utterance that sounds unfinished.
+const INCOMPLETE_GRACE: Duration = Duration::from_millis(900);
+/// Spoken sentences per reply before the rest is left to the viewer.
+const MAX_SPOKEN_SENTENCES: usize = 4;
+/// TTS deltas are 16 kHz mono PCM16.
+const PCM_BYTES_PER_SEC: f64 = OUTPUT_SAMPLE_RATE as f64 * 2.0;
+
+/// One utterance and the response it may produce.
+#[derive(Clone)]
+struct Turn {
+    cancel: Arc<AtomicBool>,
+    cancelled_notify: Arc<Notify>,
+    /// Set once the turn decided to answer (LLM request in flight or speaking).
+    responding: Arc<AtomicBool>,
+    /// Set once the first TTS audio for this turn went to the client.
+    audio_started: Arc<AtomicBool>,
+    /// Set once the transcript was logged as a user turn.
+    committed: Arc<AtomicBool>,
+    transcript: Arc<Mutex<String>>,
+    /// When the first audio went out; playback on the client starts then.
+    first_audio_at: Arc<Mutex<Option<Instant>>>,
+    /// Bytes of 16 kHz PCM sent so far.
+    audio_bytes: Arc<AtomicUsize>,
+    /// Each synthesized sentence with the audio byte offset where it ends.
+    sentence_ends: Arc<Mutex<Vec<(usize, String)>>>,
+    utterance: Arc<Vec<f32>>,
+}
+
+impl Turn {
+    fn new(utterance: Vec<f32>) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancelled_notify: Arc::new(Notify::new()),
+            responding: Arc::new(AtomicBool::new(false)),
+            audio_started: Arc::new(AtomicBool::new(false)),
+            committed: Arc::new(AtomicBool::new(false)),
+            transcript: Arc::new(Mutex::new(String::new())),
+            first_audio_at: Arc::new(Mutex::new(None)),
+            audio_bytes: Arc::new(AtomicUsize::new(0)),
+            sentence_ends: Arc::new(Mutex::new(Vec::new())),
+            utterance: Arc::new(utterance),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn same(&self, other: &Turn) -> bool {
+        Arc::ptr_eq(&self.cancel, &other.cancel)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.cancelled_notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Log the transcript as a user turn once.
+    fn commit(&self, out_tx: &mpsc::Sender<String>) {
+        if self.committed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let transcript = self.transcript.lock().unwrap().clone();
+        if transcript.is_empty() {
+            return;
+        }
+        let _ = out_tx.try_send(
+            json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": transcript,
+            })
+            .to_string(),
+        );
+    }
+}
+
+#[derive(Default)]
+struct SessionState {
+    /// Turn for the most recent utterance, whether or not it answers.
+    latest: Option<Turn>,
+    /// Turn currently answering.
+    active: Option<Turn>,
+    /// Latest answering turn, kept after it finished sending audio because the
+    /// client keeps playing it for a while (synthesis is faster than real time).
+    last_reply: Option<Turn>,
+    /// Audio of a superseded utterance, prepended to the next one.
+    carry: Vec<f32>,
+    last_speech_end: Option<Instant>,
+    last_reply_was_question: bool,
+    /// What the user actually heard of an interrupted reply.
+    interrupted_note: Option<String>,
+}
+
+type Session = Arc<Mutex<SessionState>>;
+
+/// Stop a turn. `commit` logs its transcript, which is skipped when the
+/// utterance is carried into the next one.
+fn cancel_turn(turn: &Turn, commit: bool, s: &mut SessionState, out_tx: &mpsc::Sender<String>) {
+    if turn.cancel.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    turn.cancelled_notify.notify_waiters();
+    if commit {
+        turn.commit(out_tx);
+    }
+    if s.active.as_ref().is_some_and(|a| a.same(turn)) {
+        s.active = None;
+    }
+    if turn.responding.load(Ordering::SeqCst) {
+        let _ = out_tx.try_send(json!({"type": "response.cancelled"}).to_string());
+    }
+}
+
+/// Whether the client is probably still playing this reply, judged by how much
+/// audio was sent and when playback started.
+fn still_playing(reply: &Turn) -> bool {
+    let Some(started) = *reply.first_audio_at.lock().unwrap() else {
+        return false;
+    };
+    let total = reply.audio_bytes.load(Ordering::SeqCst) as f64 / PCM_BYTES_PER_SEC;
+    started.elapsed().as_secs_f64() < total
+}
+
+/// The user really is talking over Marcus: tell the client to stop playback,
+/// and if a reply was still playing, note what the user actually heard.
+fn barge_in(s: &mut SessionState, out_tx: &mpsc::Sender<String>) {
+    if let Some(reply) = s.last_reply.take()
+        && still_playing(&reply)
+    {
+        let started = reply.first_audio_at.lock().unwrap().unwrap_or_else(Instant::now);
+        let played = started.elapsed().as_secs_f64();
+        let heard: Vec<String> = reply
+            .sentence_ends
+            .lock()
+            .unwrap()
+            .iter()
+            .take_while(|(end, _)| *end as f64 / PCM_BYTES_PER_SEC <= played)
+            .map(|(_, text)| text.clone())
+            .collect();
+        s.interrupted_note = Some(if heard.is_empty() {
+            "[The user cut off your previous reply almost immediately and heard almost none of it.]".to_string()
+        } else {
+            format!(
+                "[The user cut off your previous reply. They only heard: \"{}\" Do not assume they heard the rest.]",
+                heard.join(" ")
+            )
+        });
+    }
+    let _ = out_tx.try_send(json!({"type": "input_audio_buffer.barge_in"}).to_string());
+}
+
 async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
     info!("realtime WebSocket client connected");
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -209,8 +368,7 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
         }
     };
     let mut segmenter = VadSegmenter::new(vad, VadConfig::default());
-    let mut active_cancel: Option<Arc<AtomicBool>> = None;
-    let mut active_turn: Option<tokio::task::JoinHandle<()>> = None;
+    let session: Session = Arc::new(Mutex::new(SessionState::default()));
 
     while let Some(msg) = ws_rx.next().await {
         let msg = match msg {
@@ -246,31 +404,52 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
                         for ev in events {
                             match ev {
                                 VadEvent::SpeechStarted => {
-                                    // Cancel any active TTS/LLM response immediately (barge-in).
-                                    if let Some(cancel) = active_cancel.take() {
-                                        cancel.store(true, Ordering::Relaxed);
-                                    }
+                                    // The client ducks playback. The reply is only cut once
+                                    // the speech turns out to be a real interruption.
                                     let _ = out_tx
                                         .send(json!({"type": "input_audio_buffer.speech_started"}).to_string())
                                         .await;
+                                    let mut s = session.lock().unwrap();
+                                    let continues_previous = s.latest.as_ref().is_some_and(|t| {
+                                        !t.audio_started.load(Ordering::SeqCst) && !t.is_cancelled()
+                                    }) && s
+                                        .last_speech_end
+                                        .is_some_and(|end| end.elapsed() < MERGE_WINDOW);
+                                    if continues_previous && let Some(previous) = s.latest.take() {
+                                        s.carry = previous.utterance.as_ref().clone();
+                                        cancel_turn(&previous, false, &mut s, &out_tx);
+                                    }
+                                }
+                                VadEvent::SpeechConfirmed => {
+                                    // A second of speech over a reply is a real interruption.
+                                    let mut s = session.lock().unwrap();
+                                    barge_in(&mut s, &out_tx);
+                                    if let Some(active) = s.active.clone()
+                                        && active.audio_started.load(Ordering::SeqCst)
+                                    {
+                                        cancel_turn(&active, true, &mut s, &out_tx);
+                                    }
                                 }
                                 VadEvent::SpeechStopped(utterance) => {
                                     let _ = out_tx
                                         .send(json!({"type": "input_audio_buffer.speech_stopped"}).to_string())
                                         .await;
-                                    if let Some(cancel) = active_cancel.take() {
-                                        cancel.store(true, Ordering::Relaxed);
-                                    }
-                                    if let Some(handle) = active_turn.take() {
-                                        handle.abort();
-                                    }
-                                    let cancel = Arc::new(AtomicBool::new(false));
-                                    active_cancel = Some(Arc::clone(&cancel));
+                                    let turn = {
+                                        let mut s = session.lock().unwrap();
+                                        let mut audio = std::mem::take(&mut s.carry);
+                                        audio.extend_from_slice(&utterance);
+                                        s.last_speech_end = Some(Instant::now());
+                                        let turn = Turn::new(audio);
+                                        s.latest = Some(turn.clone());
+                                        turn
+                                    };
                                     let st = Arc::clone(&state);
+                                    let sess = Arc::clone(&session);
                                     let tx = out_tx.clone();
-                                    active_turn = Some(tokio::spawn(async move {
+                                    tokio::spawn(async move {
                                         if let Err(err) =
-                                            run_turn(st, utterance, cancel, tx.clone()).await
+                                            run_turn(st, sess, turn.clone(), tx.clone()).await
+                                            && !turn.is_cancelled()
                                         {
                                             warn!(error = %err, "realtime turn failed");
                                             let _ = tx
@@ -283,21 +462,20 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
                                                 )
                                                 .await;
                                         }
-                                    }));
+                                    });
                                 }
                             }
                         }
                     }
                     "response.cancel" => {
-                        if let Some(cancel) = active_cancel.take() {
-                            cancel.store(true, Ordering::Relaxed);
+                        let mut s = session.lock().unwrap();
+                        let had_active = s.active.is_some();
+                        for turn in [s.active.clone(), s.latest.clone()].into_iter().flatten() {
+                            cancel_turn(&turn, true, &mut s, &out_tx);
                         }
-                        if let Some(handle) = active_turn.take() {
-                            handle.abort();
+                        if !had_active {
+                            let _ = out_tx.try_send(json!({"type": "response.cancelled"}).to_string());
                         }
-                        let _ = out_tx
-                            .send(json!({"type": "response.cancelled"}).to_string())
-                            .await;
                     }
                     _ => {}
                 }
@@ -307,11 +485,14 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
         }
     }
 
-    if let Some(cancel) = active_cancel.take() {
-        cancel.store(true, Ordering::Relaxed);
-    }
-    if let Some(handle) = active_turn.take() {
-        handle.abort();
+    {
+        let mut s = session.lock().unwrap();
+        for turn in [s.active.clone(), s.latest.clone()].into_iter().flatten() {
+            turn.cancel.store(true, Ordering::SeqCst);
+            turn.cancelled_notify.notify_waiters();
+        }
+        s.active = None;
+        s.latest = None;
     }
     drop(out_tx);
     let _ = writer.await;
@@ -320,15 +501,16 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
 
 async fn run_turn(
     state: Arc<SpeechAppState>,
-    utterance: Vec<f32>,
-    cancel: Arc<AtomicBool>,
+    session: Session,
+    turn: Turn,
     out_tx: mpsc::Sender<String>,
 ) -> Result<()> {
     let t_turn = Instant::now();
 
     // 1. STT (Parakeet TDT ONNX)
     let stt = Arc::clone(&state.stt);
-    let transcript = tokio::task::spawn_blocking(move || stt.transcribe(&utterance))
+    let audio = Arc::clone(&turn.utterance);
+    let transcript = tokio::task::spawn_blocking(move || stt.transcribe(&audio))
         .await
         .context("STT task panicked")??;
     let transcript = transcript.trim().to_string();
@@ -337,47 +519,179 @@ async fn run_turn(
         transcript = %transcript,
         "STT completed"
     );
-
-    if transcript.is_empty() || is_non_lexical_filler(&transcript) || cancel.load(Ordering::Relaxed) {
-        if !transcript.is_empty() && is_non_lexical_filler(&transcript) {
+    if turn.is_cancelled() {
+        return Ok(());
+    }
+    if transcript.is_empty() || is_non_lexical_filler(&transcript) {
+        if !transcript.is_empty() {
             info!(transcript = %transcript, "ignoring non-lexical filler / noise utterance");
         }
         return Ok(());
     }
-
+    if is_for_another_assistant(&transcript) {
+        info!(transcript = %transcript, "ignoring speech addressed to another assistant");
+        return Ok(());
+    }
+    *turn.transcript.lock().unwrap() = transcript.clone();
+    // Live caption only; the transcript is logged once the turn commits.
     let _ = out_tx
         .send(
             json!({
-                "type": "conversation.item.input_audio_transcription.completed",
-                "transcript": transcript,
+                "type": "conversation.item.input_audio_transcription.delta",
+                "delta": transcript,
             })
             .to_string(),
         )
         .await;
 
+    // Give an unfinished sentence a moment; more speech supersedes this turn.
+    if looks_incomplete(&transcript) {
+        tokio::select! {
+            _ = tokio::time::sleep(INCOMPLETE_GRACE) => {}
+            _ = turn.cancelled() => return Ok(()),
+        }
+    }
+
+    let (busy_silent, busy_speaking, last_was_question) = {
+        let s = session.lock().unwrap();
+        if turn.is_cancelled() {
+            return Ok(());
+        }
+        let active = s.active.as_ref().filter(|a| !a.is_cancelled());
+        let speaking = active.is_some_and(|a| a.audio_started.load(Ordering::SeqCst))
+            || s.last_reply.as_ref().is_some_and(still_playing);
+        (active.is_some() && !speaking, speaking, s.last_reply_was_question)
+    };
+
+    if is_presence_check(&transcript) {
+        if busy_speaking {
+            return Ok(());
+        }
+        turn.commit(&out_tx);
+        let reply = if busy_silent {
+            "I'm here, still working on it."
+        } else {
+            "I'm here."
+        };
+        return speak_local_reply(&state, &turn, reply, &out_tx).await;
+    }
+    if is_stop_command(&transcript) {
+        // "Stop." / "Wait." just silences Marcus; it is not a question for the agent.
+        turn.commit(&out_tx);
+        let mut s = session.lock().unwrap();
+        barge_in(&mut s, &out_tx);
+        if let Some(active) = s.active.clone() {
+            cancel_turn(&active, true, &mut s, &out_tx);
+        }
+        return Ok(());
+    }
+    if is_backchannel(&transcript) && (busy_silent || busy_speaking || !last_was_question) {
+        info!(transcript = %transcript, "ignoring backchannel utterance");
+        return Ok(());
+    }
+
+    // A real request: it replaces whatever was answering.
+    let note = {
+        let mut s = session.lock().unwrap();
+        if turn.is_cancelled() {
+            return Ok(());
+        }
+        barge_in(&mut s, &out_tx);
+        if let Some(previous) = s.active.clone()
+            && !previous.same(&turn)
+        {
+            cancel_turn(&previous, true, &mut s, &out_tx);
+        }
+        turn.responding.store(true, Ordering::SeqCst);
+        s.active = Some(turn.clone());
+        s.last_reply = Some(turn.clone());
+        s.interrupted_note.take()
+    };
+    // Log the request now so it precedes the agent's tool output in the transcript.
+    turn.commit(&out_tx);
+
     let _ = out_tx
         .send(json!({"type": "response.created"}).to_string())
         .await;
 
-    // 2. Stream LLM SSE from ZeroClaw shim and synthesize sentence-by-sentence
+    let result = stream_reply(&state, &turn, note.as_deref(), &transcript, &out_tx).await;
+
+    let full_reply = {
+        let mut s = session.lock().unwrap();
+        if s.active.as_ref().is_some_and(|a| a.same(&turn)) {
+            s.active = None;
+        }
+        match result {
+            Ok(Some(reply)) if !turn.is_cancelled() => {
+                s.last_reply_was_question = reply.trim_end().ends_with('?');
+                reply
+            }
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                if !turn.is_cancelled() {
+                    turn.commit(&out_tx);
+                    turn.responding.store(false, Ordering::SeqCst);
+                    let _ = out_tx.try_send(json!({"type": "response.cancelled"}).to_string());
+                }
+                return Err(err);
+            }
+        }
+    };
+    turn.commit(&out_tx);
+
+    let _ = out_tx
+        .send(
+            json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": full_reply.trim(),
+            })
+            .to_string(),
+        )
+        .await;
+    let _ = out_tx
+        .send(json!({"type": "response.done"}).to_string())
+        .await;
+
+    info!(
+        total_ms = t_turn.elapsed().as_millis(),
+        reply_chars = full_reply.len(),
+        "realtime turn completed"
+    );
+    Ok(())
+}
+
+/// Stream the agent's reply and speak it sentence by sentence. Returns `None`
+/// when the turn was cancelled.
+async fn stream_reply(
+    state: &Arc<SpeechAppState>,
+    turn: &Turn,
+    note: Option<&str>,
+    transcript: &str,
+    out_tx: &mpsc::Sender<String>,
+) -> Result<Option<String>> {
     let url = format!(
         "{}/chat/completions",
         state.llm_base_url.trim_end_matches('/')
     );
+    let mut messages = Vec::new();
+    if let Some(note) = note {
+        messages.push(json!({"role": "system", "content": note}));
+    }
+    messages.push(json!({"role": "user", "content": transcript}));
     let body = json!({
         "model": state.llm_model,
         "stream": true,
-        "messages": [{"role": "user", "content": transcript}],
+        "messages": messages,
     });
 
-    let mut resp = state
-        .http_client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .with_context(|| format!("failed POST {url}"))?;
-
+    // Dropping the request on cancel closes the connection, which stops the
+    // agent turn behind the shim.
+    let mut resp = tokio::select! {
+        resp = state.http_client.post(&url).json(&body).send() => {
+            resp.with_context(|| format!("failed POST {url}"))?
+        }
+        _ = turn.cancelled() => return Ok(None),
+    };
     if !resp.status().is_success() {
         anyhow::bail!("LLM shim returned HTTP {}", resp.status());
     }
@@ -386,34 +700,35 @@ async fn run_turn(
     let mut sentence_buf = String::new();
     let mut full_reply = String::new();
     let mut first_flushed = false;
+    let mut spoken_sentences = 0_usize;
+    let mut truncated = false;
 
     // Decouple LLM SSE token streaming from Qwen3-TTS synthesis so sentence N+1
     // streams from the LLM while sentence N is synthesizing (zero inter-sentence gap).
     let (tts_tx, mut tts_rx) = mpsc::channel::<String>(32);
-    let tts_state = Arc::clone(&state);
-    let tts_cancel = Arc::clone(&cancel);
+    let tts_state = Arc::clone(state);
+    let tts_turn = turn.clone();
     let tts_out = out_tx.clone();
     let tts_task = tokio::spawn(async move {
         while let Some(chunk_text) = tts_rx.recv().await {
-            if tts_cancel.load(Ordering::Relaxed) {
+            if tts_turn.is_cancelled() {
                 return Ok(false);
             }
-            if !speak_sentence(&tts_state, &chunk_text, &tts_cancel, &tts_out).await? {
+            if !speak_sentence(&tts_state, &chunk_text, &tts_turn, &tts_out).await? {
                 return Ok(false);
             }
         }
         Ok::<bool, anyhow::Error>(true)
     });
 
-    while let Some(chunk) = resp.chunk().await.context("LLM SSE read error")? {
-        if cancel.load(Ordering::Relaxed) {
-            drop(tts_tx);
-            let _ = tts_task.await;
-            let _ = out_tx
-                .send(json!({"type": "response.cancelled"}).to_string())
-                .await;
-            return Ok(());
-        }
+    loop {
+        let chunk = tokio::select! {
+            chunk = resp.chunk() => chunk.context("LLM SSE read error")?,
+            _ = turn.cancelled() => None,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
         sse_buf.push_str(&String::from_utf8_lossy(&chunk));
 
         while let Some(nl) = sse_buf.find('\n') {
@@ -475,6 +790,14 @@ async fn run_turn(
                     continue;
                 }
                 first_flushed = true;
+                // Marcus is about to speak, so this utterance is a committed turn.
+                turn.commit(out_tx);
+                // A rambling report is cut short; the full text is in the viewer.
+                if spoken_sentences >= MAX_SPOKEN_SENTENCES {
+                    truncated = true;
+                    continue;
+                }
+                spoken_sentences += 1;
                 if tts_tx.send(clean).await.is_err() {
                     break;
                 }
@@ -484,54 +807,69 @@ async fn run_turn(
 
     // Flush any remaining tail text into the TTS queue, then close channel and await completion.
     let tail = sanitize_tts_text(&sentence_buf);
-    if !tail.is_empty() && !cancel.load(Ordering::Relaxed) {
-        let _ = tts_tx.send(tail).await;
+    if !tail.is_empty() && !turn.is_cancelled() {
+        turn.commit(out_tx);
+        if spoken_sentences < MAX_SPOKEN_SENTENCES {
+            let _ = tts_tx.send(tail).await;
+        } else {
+            truncated = true;
+        }
+    }
+    if truncated && !turn.is_cancelled() {
+        let _ = tts_tx.send("The rest is in the viewer.".to_string()).await;
     }
     drop(tts_tx);
 
     let tts_completed = tts_task.await.context("TTS worker panicked")??;
-    if !tts_completed || cancel.load(Ordering::Relaxed) {
-        let _ = out_tx
-            .send(json!({"type": "response.cancelled"}).to_string())
-            .await;
+    if !tts_completed || turn.is_cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(full_reply))
+}
+
+/// Answer locally without the agent, e.g. "are you there?".
+async fn speak_local_reply(
+    state: &Arc<SpeechAppState>,
+    turn: &Turn,
+    reply: &str,
+    out_tx: &mpsc::Sender<String>,
+) -> Result<()> {
+    let _ = out_tx
+        .send(json!({"type": "response.created"}).to_string())
+        .await;
+    if !speak_sentence(state, reply, turn, out_tx).await? {
         return Ok(());
     }
-
     let _ = out_tx
-        .send(
-            json!({
-                "type": "response.output_audio_transcript.done",
-                "transcript": full_reply.trim(),
-            })
-            .to_string(),
-        )
+        .send(json!({"type": "response.output_audio_transcript.done", "transcript": reply}).to_string())
         .await;
     let _ = out_tx
         .send(json!({"type": "response.done"}).to_string())
         .await;
-
-    info!(
-        total_ms = t_turn.elapsed().as_millis(),
-        reply_chars = full_reply.len(),
-        "realtime turn completed"
-    );
     Ok(())
 }
 
 async fn speak_sentence(
     state: &Arc<SpeechAppState>,
     sentence: &str,
-    cancel: &Arc<AtomicBool>,
+    turn: &Turn,
     out_tx: &mpsc::Sender<String>,
 ) -> Result<bool> {
     let tts = Arc::clone(&state.tts);
     let text = sentence.to_string();
     let voice = state.default_voice.clone();
-    let cancel_clone = Arc::clone(cancel);
+    let cancel = Arc::clone(&turn.cancel);
+    let audio_started = Arc::clone(&turn.audio_started);
+    let first_audio_at = Arc::clone(&turn.first_audio_at);
+    let audio_bytes = Arc::clone(&turn.audio_bytes);
     let tx = out_tx.clone();
 
     let completed = tokio::task::spawn_blocking(move || {
-        tts.synthesize_streaming(&text, Some(&voice), None, &cancel_clone, |pcm16| {
+        tts.synthesize_streaming(&text, Some(&voice), None, &cancel, |pcm16| {
+            if !audio_started.swap(true, Ordering::SeqCst) {
+                first_audio_at.lock().unwrap().get_or_insert_with(Instant::now);
+            }
+            audio_bytes.fetch_add(pcm16.len(), Ordering::SeqCst);
             let payload = json!({
                 "type": "response.output_audio.delta",
                 "delta": B64.encode(pcm16),
@@ -542,8 +880,128 @@ async fn speak_sentence(
     })
     .await
     .context("TTS task panicked")??;
+    if completed {
+        let end = turn.audio_bytes.load(Ordering::SeqCst);
+        turn.sentence_ends.lock().unwrap().push((end, sentence.to_string()));
+    }
 
     Ok(completed)
+}
+
+fn normalized_words(text: &str) -> Vec<String> {
+    text.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' {
+                c.to_lowercase().next().unwrap_or(c)
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Short acknowledgements that only need an answer when Marcus just asked a question.
+pub(crate) fn is_backchannel(transcript: &str) -> bool {
+    let words = normalized_words(transcript);
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    words.iter().all(|w| {
+        matches!(
+            w.as_str(),
+            "yeah" | "yep" | "yup" | "yes" | "ya" | "ok" | "okay" | "alright" | "right"
+                | "sure" | "cool" | "nice" | "great" | "got" | "it" | "i" | "see" | "oh"
+                | "uh" | "huh" | "mhm" | "mm" | "hmm" | "so" | "and" | "well"
+        )
+    }) && !words.iter().all(|w| matches!(w.as_str(), "i" | "it" | "so" | "and" | "well"))
+}
+
+/// "Are you there?", "Hello?", "Can you hear me?" and plain greetings.
+pub(crate) fn is_presence_check(transcript: &str) -> bool {
+    let words = normalized_words(transcript);
+    if words.is_empty() || words.len() > 8 {
+        return false;
+    }
+    let mut rest: &[&str] = &words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !matches!(*w, "hey" | "hello" | "hi" | "marcus" | "still" | "now" | "yo"))
+        .collect::<Vec<_>>();
+    const CHECKS: &[&[&str]] = &[
+        &["are", "you", "there"],
+        &["you", "there"],
+        &["are", "you", "here"],
+        &["can", "you", "hear", "me"],
+        &["do", "you", "hear", "me"],
+        &["are", "you", "listening"],
+        &["is", "anyone", "there"],
+    ];
+    // The utterance may chain several checks: "Are you there? Can you hear me?"
+    while !rest.is_empty() {
+        let Some(check) = CHECKS.iter().find(|c| rest.starts_with(c)) else {
+            return false;
+        };
+        rest = &rest[check.len()..];
+    }
+    true
+}
+
+/// "Stop", "wait", "be quiet" and similar, on their own.
+pub(crate) fn is_stop_command(transcript: &str) -> bool {
+    let words = normalized_words(transcript);
+    let rest: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !matches!(*w, "ok" | "okay" | "marcus" | "please" | "just" | "no" | "hey" | "uh" | "um"))
+        .collect();
+    matches!(
+        rest.join(" ").as_str(),
+        "stop" | "stop stop" | "stop talking" | "wait" | "wait wait" | "hold on" | "shut up"
+            | "be quiet" | "quiet" | "enough" | "never mind" | "nevermind" | "cancel" | "cancel that"
+    )
+}
+
+/// "OK Google, turn off the TV" is meant for another device in the room.
+pub(crate) fn is_for_another_assistant(transcript: &str) -> bool {
+    let words = normalized_words(transcript);
+    let first_two = words.iter().take(2).map(String::as_str).collect::<Vec<_>>();
+    matches!(
+        first_two.as_slice(),
+        ["ok" | "okay" | "hey" | "hi", "google" | "siri" | "alexa" | "gemini"]
+            | ["alexa" | "siri" | "google", ..]
+    )
+}
+
+/// An utterance that likely stopped mid-sentence.
+pub(crate) fn looks_incomplete(transcript: &str) -> bool {
+    let trimmed = transcript.trim_end();
+    if trimmed.ends_with(',') || trimmed.ends_with("...") || trimmed.ends_with('-') {
+        return true;
+    }
+    if trimmed.ends_with('?') || trimmed.ends_with('!') {
+        return false;
+    }
+    let Some(last) = normalized_words(trimmed).pop() else {
+        return false;
+    };
+    // Parakeet often closes a fragment with a period, so only conjunctions and
+    // articles count as unfinished after one.
+    if trimmed.ends_with('.') {
+        return matches!(
+            last.as_str(),
+            "and" | "but" | "so" | "or" | "because" | "the" | "a" | "an" | "to" | "of" | "my" | "your"
+        );
+    }
+    matches!(
+        last.as_str(),
+        "and" | "but" | "so" | "or" | "because" | "the" | "a" | "an" | "to" | "of" | "for"
+            | "with" | "my" | "your" | "can" | "could" | "would" | "i" | "i'm" | "is" | "are"
+            | "if" | "then" | "that" | "like" | "um" | "uh" | "in" | "on" | "at" | "about"
+            | "what" | "which" | "please"
+    )
 }
 
 /// Eager first-clause splitter to minimize time-to-first-audio (TTFA).
@@ -697,6 +1155,50 @@ mod tests {
             sanitize_tts_text("See [docs](https://example.com) now."),
             "See docs now."
         );
+        // IDs were read aloud; dates and phone numbers must survive.
+        assert_eq!(
+            sanitize_tts_text("Started it, ID `f7ca6294-1a2b-4c3d` on 2026-12-10, call 6135550142."),
+            "Started it, ID on 2026-12-10, call 6135550142."
+        );
+    }
+
+    #[test]
+    fn classifies_backchannels_presence_checks_and_unfinished_speech() {
+        // Utterances from real sessions that used to get a full agent reply.
+        for ack in ["Yeah.", "Okay.", "Yeah, yeah.", "Got it.", "Oh, okay.", "Right."] {
+            assert!(is_backchannel(ack), "{ack}");
+        }
+        for request in ["No.", "Stop.", "Yes, hang up.", "Yeah, open the browser.", "So.", "Thanks."] {
+            assert!(!is_backchannel(request), "{request}");
+        }
+
+        for check in ["Hello?", "Are you there?", "Hello, are you there? Can you hear me", "Hey Marcus.", "Are you still there?"] {
+            assert!(is_presence_check(check), "{check}");
+        }
+        for request in ["Hey Marcus, open the browser.", "Are you there yet with the build?", "Can you hear the music?"] {
+            assert!(!is_presence_check(request), "{request}");
+        }
+
+        for other in ["Okay, Google, turn off the T V.", "Hey Google, play music.", "Alexa, lights off."] {
+            assert!(is_for_another_assistant(other), "{other}");
+        }
+        for mine in ["Okay, open Google Chrome.", "Can you google the weather?", "Hey Marcus, ask Google."] {
+            assert!(!is_for_another_assistant(mine), "{mine}");
+        }
+
+        for stop in ["Stop.", "Okay, stop talking.", "Wait.", "Never mind.", "Marcus, be quiet.", "Okay, okay. Uh stop stop."] {
+            assert!(is_stop_command(stop), "{stop}");
+        }
+        for request in ["Wait, stop, tell me the time in Tokyo.", "Stop the music.", "Don't stop."] {
+            assert!(!is_stop_command(request), "{request}");
+        }
+
+        for cut in ["Yeah. Can can I", "So I live here in this city and", "Open the,", "Can you call my"] {
+            assert!(looks_incomplete(cut), "{cut}");
+        }
+        for done in ["Can you call my iPhone?", "Open the browser.", "What time is it", "Tell me what the capital is?", "That is it."] {
+            assert!(!looks_incomplete(done), "{done}");
+        }
     }
 
     #[test]

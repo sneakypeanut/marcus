@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -282,6 +282,10 @@ impl DesktopCallController {
     }
 }
 
+/// Playback volume while the user talks over Marcus, before the speech
+/// service decides whether it is a real interruption.
+const DUCKED_GAIN: f32 = 0.3;
+
 #[derive(Default)]
 struct AudioEpoch(AtomicU64);
 
@@ -334,11 +338,14 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
     let (flush_tx, flush_rx) = watch::channel(0_u64);
     let epoch = Arc::new(AudioEpoch::default());
     let (writer_stop_tx, writer_stop_rx) = watch::channel(false);
+    let playback_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+    let goodbye_sink = output_sink.clone();
     let mut writer = tokio::spawn(write_audio(
         audio_rx,
         flush_rx,
         writer_stop_rx,
         Arc::clone(&epoch),
+        Arc::clone(&playback_gain),
         output_sink,
         cfg.realtime.sample_rate,
         cfg.realtime.channels,
@@ -369,6 +376,8 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
     let mut mic_buffer = vec![0_u8; 1024];
     let mut voxtype_recording = false;
     let mut last_voxtype_check = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut last_activity = std::time::Instant::now();
+    let mut idle_check = tokio::time::interval(std::time::Duration::from_secs(1));
 
     let call_result: Result<()> = async {
         loop {
@@ -376,6 +385,24 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
                 biased;
                 result = stop.changed() => {
                     if result.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+                _ = idle_check.tick() => {
+                    let idle = std::time::Duration::from_secs(cfg.audio.idle_timeout_secs);
+                    // Background tasks announce their results on the live call, so keep it open.
+                    if cfg.audio.idle_timeout_secs > 0
+                        && !muted
+                        && !response_active
+                        && !user_speaking
+                        && last_activity.elapsed() >= idle
+                        && !crate::avatar_telemetry::is_tts_playing_or_tail(500)
+                        && state.snapshot().active_tasks == 0
+                    {
+                        tracing::info!("desktop call idle; ending it");
+                        let _ = tts
+                            .speak("Going quiet. Say hey Marcus when you need me.", &goodbye_sink)
+                            .await;
                         break;
                     }
                 }
@@ -431,25 +458,43 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
                             };
                             match event.get("type").and_then(Value::as_str).unwrap_or_default() {
                                 "input_audio_buffer.speech_started" => {
+                                    // Duck the reply. The speech service sends `barge_in` once
+                                    // the speech is a real interruption, so a cough or "yeah"
+                                    // no longer cuts Marcus off. Not counted as activity: room
+                                    // chatter must not keep the call open.
                                     user_speaking = true;
+                                    playback_gain.store(DUCKED_GAIN.to_bits(), Ordering::Relaxed);
                                     crate::avatar_telemetry::emit_state("listening", None, None);
-                                    flush_output(&epoch, &flush_tx);
+                                    // Proactive announcements cannot be ducked; stop them.
                                     tts.cancel_speech().await;
-                                    if response_active {
-                                        ws_sink
-                                            .send(Message::Text(json!({"type": "response.cancel"}).to_string().into()))
-                                            .await
-                                            .context("failed to cancel response during barge-in")?;
-                                        response_active = false;
-                                        mute_until_next_response = true;
-                                    }
                                     quiet.send_replace(false);
                                 }
                                 "input_audio_buffer.speech_stopped" => {
                                     user_speaking = false;
+                                    playback_gain.store(1.0_f32.to_bits(), Ordering::Relaxed);
                                     quiet.send_replace(!response_active);
                                 }
+                                "conversation.item.input_audio_transcription.delta" => {
+                                    if let Some(text) = event.get("delta").and_then(Value::as_str)
+                                        && !text.trim().is_empty()
+                                    {
+                                        let trimmed = text.trim();
+                                        crate::avatar_telemetry::emit_caption("user", trimmed, false);
+                                        // Hang up right after STT instead of waiting for the agent.
+                                        if is_hangup_phrase(trimmed) {
+                                            state.append_transcript(
+                                                CallSource::Desktop,
+                                                TranscriptRole::User,
+                                                trimmed.to_owned(),
+                                                None,
+                                            );
+                                            tracing::info!("voice hangup phrase detected; ending desktop call");
+                                            break;
+                                        }
+                                    }
+                                }
                                 "response.created" => {
+                                    last_activity = std::time::Instant::now();
                                     response_active = true;
                                     mute_until_next_response = false;
                                     live_assistant_caption.clear();
@@ -457,6 +502,7 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
                                     crate::avatar_telemetry::emit_state("thinking", None, None);
                                 }
                                 "response.done" => {
+                                    last_activity = std::time::Instant::now();
                                     response_active = false;
                                     quiet.send_replace(!user_speaking);
                                     // Restore base mode to listening/muted while paced TTS overlay finishes cleanly.
@@ -466,8 +512,21 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
                                         None,
                                     );
                                 }
+                                // The speech service decided the user is really talking
+                                // over Marcus. Playback can outlast the server's turn,
+                                // since synthesis runs faster than real time.
+                                "input_audio_buffer.barge_in" => {
+                                    flush_output(&epoch, &flush_tx);
+                                    tts.cancel_speech().await;
+                                    mute_until_next_response = true;
+                                    live_assistant_caption.clear();
+                                    crate::avatar_telemetry::emit_caption("assistant", "", true);
+                                }
                                 "response.cancelled" => {
+                                    flush_output(&epoch, &flush_tx);
+                                    tts.cancel_speech().await;
                                     response_active = false;
+                                    mute_until_next_response = true;
                                     live_assistant_caption.clear();
                                     quiet.send_replace(!user_speaking);
                                     crate::avatar_telemetry::flush_tts();
@@ -483,6 +542,7 @@ async fn run_call(runtime: CallRuntime) -> Result<()> {
                                         && !text.trim().is_empty()
                                     {
                                         let trimmed = text.trim();
+                                        last_activity = std::time::Instant::now();
                                         crate::avatar_telemetry::emit_caption("user", trimmed, true);
                                         state.append_transcript(
                                             CallSource::Desktop,
@@ -677,27 +737,48 @@ fn is_voxtype_recording() -> bool {
     false
 }
 
+/// "Hang up", "hank up please", "end the call", "bye Marcus", and similar.
+/// Filler words around the command are ignored; anything else means the user
+/// is saying more than goodbye.
 fn is_hangup_phrase(text: &str) -> bool {
     let norm: String = text
         .to_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
         .collect();
-    let words: Vec<&str> = norm.split_whitespace().collect();
-    if words.is_empty() || words.len() > 6 {
+    let words: Vec<&str> = norm
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "yes" | "yeah" | "ok" | "okay" | "please" | "now" | "marcus" | "you" | "can"
+                    | "just" | "go" | "ahead" | "and" | "then" | "alright" | "thanks" | "thank"
+            )
+        })
+        .collect();
+    if words.is_empty() || words.len() > 4 {
         return false;
     }
     let joined = words.join(" ");
-    joined == "hang up"
-        || joined == "yes hang up"
-        || joined == "please hang up"
-        || joined == "ok hang up"
-        || joined == "okay hang up"
-        || joined == "end call"
-        || joined == "end the call"
-        || joined == "stop call"
-        || joined == "stop the call"
-        || joined == "goodbye hang up"
+    matches!(
+        joined.as_str(),
+        "hang up"
+            | "hank up"
+            | "hang it up"
+            | "hung up"
+            | "hangup"
+            | "end call"
+            | "end the call"
+            | "stop call"
+            | "stop the call"
+            | "goodbye"
+            | "bye"
+            | "bye bye"
+            | "goodbye hang up"
+            | "bye hang up"
+            | "that s all"
+            | "that is all"
+    )
 }
 
 fn flush_output(epoch: &AudioEpoch, flush: &watch::Sender<u64>) {
@@ -753,6 +834,7 @@ async fn write_audio(
     mut flush: watch::Receiver<u64>,
     mut stop: watch::Receiver<bool>,
     epoch: Arc<AudioEpoch>,
+    gain: Arc<AtomicU32>,
     sink: String,
     sample_rate: u32,
     channels: u16,
@@ -797,6 +879,8 @@ async fn write_audio(
                         break;
                     };
                     if epoch.accepts(chunk.epoch) {
+                        let mut pcm = chunk.pcm;
+                        apply_gain(&mut pcm, f32::from_bits(gain.load(Ordering::Relaxed)));
                         enum WriteResult {
                             Complete(Result<()>),
                             Flushed,
@@ -821,7 +905,7 @@ async fn write_audio(
                             result = stdin
                                 .as_mut()
                                 .ok_or_else(|| anyhow!("pacat stdin is unavailable"))?
-                                .write_all(&chunk.pcm) => {
+                                .write_all(&pcm) => {
                                     WriteResult::Complete(
                                         result.context("failed writing realtime PCM to pacat")
                                     )
@@ -858,6 +942,17 @@ async fn write_audio(
     result
 }
 
+fn apply_gain(pcm: &mut [u8], gain: f32) {
+    if gain >= 1.0 {
+        return;
+    }
+    for sample in pcm.chunks_exact_mut(2) {
+        let value = i16::from_le_bytes([sample[0], sample[1]]);
+        let scaled = (f32::from(value) * gain) as i16;
+        sample.copy_from_slice(&scaled.to_le_bytes());
+    }
+}
+
 async fn restart_player(
     sink: &str,
     sample_rate: u32,
@@ -880,6 +975,17 @@ async fn restart_player(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hangup_matches_misheard_and_padded_commands_only() {
+        // "Hank up" and "Yes, hang up" were missed or sent to the agent in real calls.
+        for phrase in ["Hank up.", "Yes, hang up.", "Okay Marcus, hang up please.", "End the call.", "Bye Marcus.", "Thanks, bye."] {
+            assert!(is_hangup_phrase(phrase), "{phrase}");
+        }
+        for phrase in ["Don't hang up.", "Hang on.", "Say goodbye to my mom.", "Can you call my iPhone?"] {
+            assert!(!is_hangup_phrase(phrase), "{phrase}");
+        }
+    }
 
     #[test]
     fn barge_in_invalidates_queued_audio() {

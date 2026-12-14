@@ -233,19 +233,16 @@ async fn run_sip_bridge_once(cfg: &Config, mut stop: watch::Receiver<bool>) -> R
                                     response_active = true;
                                     mute_until_next = false;
                                 }
-                                "response.done" | "response.cancelled" => {
+                                "response.done" => {
                                     response_active = false;
                                 }
-                                "input_audio_buffer.speech_started" => {
+                                // The speech service decides when speech is a real
+                                // interruption and then cancels the reply.
+                                "response.cancelled" | "input_audio_buffer.barge_in" => {
                                     let next = epoch.fetch_add(1, Ordering::SeqCst) + 1;
                                     flush_tx.send_replace(next);
-                                    if response_active {
-                                        mute_until_next = true;
-                                        response_active = false;
-                                        let _ = ws_sink
-                                            .send(Message::Text(json!({"type": "response.cancel"}).to_string().into()))
-                                            .await;
-                                    }
+                                    mute_until_next = true;
+                                    response_active = false;
                                 }
                                 "response.output_audio.delta" | "response.audio.delta" => {
                                     if mute_until_next {
