@@ -58,6 +58,11 @@ pub fn sanitize_for_speech(raw: &str) -> String {
             .replace('`', "")
             .replace("**", "")
             .replace("__", "");
+        // ZeroClaw appends "*Turn stopped: reached maximum tool iterations (3).*"
+        // when a turn hits its tool cap; that is a log line, not speech.
+        if cleaned.trim_matches(|c: char| c == '*' || c == '_' || c.is_whitespace()).starts_with("Turn stopped:") {
+            continue;
+        }
         let collapsed = cleaned
             .split_whitespace()
             .filter(|tok| {

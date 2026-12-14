@@ -65,7 +65,7 @@ pub struct AudioConfig {
 pub struct SpeakerConfig {
     /// Ignore utterances that don't match the enrolled voiceprint
     pub enabled: bool,
-    /// Cosine similarity threshold (0.0..=1.0). Higher = stricter (0.55..0.68 typical).
+    /// Cosine similarity threshold (0.0..=1.0). Higher = stricter.
     pub threshold: f32,
     /// Path to enrolled voiceprint JSON (created by `marcus enroll`)
     pub voiceprint_path: String,
@@ -201,7 +201,9 @@ impl Default for SpeakerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            threshold: 0.58,
+            // Call audio goes through echo cancellation and the voiceprint does not,
+            // so the owner scores 0.4-0.75 on calls while other voices score near 0.
+            threshold: 0.35,
             voiceprint_path: "~/.config/zeroclaw-voice/voiceprint.json".to_string(),
             model_path: "~/.local/share/zeroclaw-voice/models/wespeaker_en_voxceleb_CAM++.onnx"
                 .to_string(),

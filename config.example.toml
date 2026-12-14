@@ -43,8 +43,9 @@ exclude_prefixes = ["zc_"]
 [speaker]
 # Ignore speech that doesn't match your enrolled voiceprint (run `zeroclaw-voice enroll` first)
 enabled = false
-# Cosine similarity threshold (0.55..0.68 typical; higher = stricter)
-threshold = 0.58
+# Cosine similarity threshold (higher = stricter). On calls the owner scores
+# about 0.4-0.75 and other voices near 0.
+threshold = 0.35
 voiceprint_path = "~/.config/zeroclaw-voice/voiceprint.json"
 model_path = "~/.local/share/zeroclaw-voice/models/wespeaker_en_voxceleb_CAM++.onnx"
 

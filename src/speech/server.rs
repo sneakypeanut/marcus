@@ -172,8 +172,8 @@ async fn handle_realtime_upgrade(
 const MERGE_WINDOW: Duration = Duration::from_millis(2500);
 /// Extra wait before answering an utterance that sounds unfinished.
 const INCOMPLETE_GRACE: Duration = Duration::from_millis(900);
-/// One second of 16 kHz audio: the shortest utterance worth a speaker check.
-const MIN_SPEAKER_CHECK_SAMPLES: usize = 16_000;
+/// 1.5 s of 16 kHz audio: shorter utterances score too unreliably to reject.
+const MIN_SPEAKER_CHECK_SAMPLES: usize = 24_000;
 /// Spoken sentences per reply before the rest is left to the viewer.
 const MAX_SPOKEN_SENTENCES: usize = 4;
 /// TTS deltas are 16 kHz mono PCM16.
@@ -198,11 +198,15 @@ struct Turn {
     /// Each synthesized sentence with the audio byte offset where it ends.
     sentence_ends: Arc<Mutex<Vec<(usize, String)>>>,
     utterance: Arc<Vec<f32>>,
+    /// Samples at the end of `utterance` from the latest speech segment; the
+    /// rest was carried over from earlier speech merged into this turn.
+    newest_samples: usize,
 }
 
 impl Turn {
-    fn new(utterance: Vec<f32>) -> Self {
+    fn new(utterance: Vec<f32>, newest_samples: usize) -> Self {
         Self {
+            newest_samples,
             cancel: Arc::new(AtomicBool::new(false)),
             cancelled_notify: Arc::new(Notify::new()),
             responding: Arc::new(AtomicBool::new(false)),
@@ -472,7 +476,7 @@ async fn run_realtime_session(socket: WebSocket, state: Arc<SpeechAppState>) {
                                         let mut audio = std::mem::take(&mut s.carry);
                                         audio.extend_from_slice(&utterance);
                                         s.last_speech_end = Some(Instant::now());
-                                        let turn = Turn::new(audio);
+                                        let turn = Turn::new(audio, utterance.len());
                                         s.latest = Some(turn.clone());
                                         turn
                                     };
@@ -559,7 +563,7 @@ async fn run_turn(
     let transcript = tokio::task::spawn_blocking(move || stt.transcribe(&audio))
         .await
         .context("STT task panicked")??;
-    let transcript = transcript.trim().to_string();
+    let mut transcript = transcript.trim().to_string();
     info!(
         stt_ms = t_turn.elapsed().as_millis(),
         transcript = %transcript,
@@ -582,7 +586,37 @@ async fn run_turn(
         match task.await.context("speaker check task panicked")? {
             Ok(score) if score < check.threshold => {
                 info!(score, threshold = check.threshold, transcript = %transcript, "ignoring speech from someone else");
-                return Ok(());
+                // Another voice (a video, the TV) merged with the owner's newest
+                // words drags the whole score down; check those words alone.
+                let newest = turn.newest_samples;
+                if newest >= turn.utterance.len() || newest < MIN_SPEAKER_CHECK_SAMPLES {
+                    return Ok(());
+                }
+                let tail: Arc<Vec<f32>> = Arc::new(turn.utterance[turn.utterance.len() - newest..].to_vec());
+                let (owner, audio) = (Arc::clone(&owner), Arc::clone(&tail));
+                let tail_score = tokio::task::spawn_blocking(move || match owner.as_ref() {
+                    Some(check) => check.score(&audio),
+                    None => Ok(1.0),
+                })
+                .await
+                .context("speaker check task panicked")?;
+                let Ok(tail_score) = tail_score.map_err(|err| warn!(error = %format!("{err:#}"), "speaker check failed"))
+                else {
+                    return Ok(());
+                };
+                if tail_score < check.threshold || turn.is_cancelled() {
+                    return Ok(());
+                }
+                let stt = Arc::clone(&state.stt);
+                transcript = tokio::task::spawn_blocking(move || stt.transcribe(&tail))
+                    .await
+                    .context("STT task panicked")??
+                    .trim()
+                    .to_string();
+                info!(score = tail_score, transcript = %transcript, "kept the owner's latest speech from a mixed utterance");
+                if transcript.is_empty() || is_non_lexical_filler(&transcript) {
+                    return Ok(());
+                }
             }
             Ok(score) => info!(score, "speaker verified"),
             Err(err) => warn!(error = %format!("{err:#}"), "speaker check failed; accepting utterance"),
@@ -1202,6 +1236,10 @@ mod tests {
     fn sanitizes_emojis_tables_and_markdown_for_tts() {
         assert_eq!(sanitize_tts_text("Hey! What's up? 🦀"), "Hey! What's up?");
         assert_eq!(sanitize_tts_text("🦀"), "");
+        assert_eq!(
+            sanitize_tts_text("Done.\n\n*Turn stopped: reached maximum tool iterations (3).*"),
+            "Done."
+        );
         assert_eq!(sanitize_tts_text("Check `foo` **now**."), "Check foo now.");
         assert_eq!(
             sanitize_tts_text("Here:\n| Timer | Schedule |\n|---|---|\n| a | daily |\nDone."),

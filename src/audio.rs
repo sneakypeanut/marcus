@@ -160,6 +160,9 @@ fn is_usable_device(
             .iter()
             .any(|prefix| name.starts_with(prefix))
         && !(is_source && name.ends_with(".monitor"))
+        // Our own echo-cancel devices are never hardware, even if one was
+        // left as the default.
+        && !name.starts_with("zeroclaw_voice_")
 }
 
 fn pactl_names(kind: &str) -> Result<Vec<String>> {
@@ -189,6 +192,9 @@ pub struct AecGuard {
     module_id: Option<u32>,
     sink: String,
     source: String,
+    /// The hardware sink that was the default before the call, when the call
+    /// made the echo-cancel sink the default.
+    restore_default_sink: Option<String>,
 }
 
 static AEC_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -232,6 +238,7 @@ impl AecGuard {
                 module_id: None,
                 sink: hardware.sink.clone(),
                 source: hardware.source.clone(),
+                restore_default_sink: None,
             });
         }
 
@@ -262,10 +269,11 @@ impl AecGuard {
         }
         let module_id = parse_module_id(&String::from_utf8_lossy(&output.stdout))?;
 
-        let guard = Self {
+        let mut guard = Self {
             module_id: Some(module_id),
             sink: sink.clone(),
             source: source.clone(),
+            restore_default_sink: None,
         };
         let ready = (0..10).any(|_| {
             let sinks = pactl_names("sinks");
@@ -280,6 +288,16 @@ impl AecGuard {
         });
         if !ready {
             bail!("PipeWire did not expose the echo-cancel devices after loading the module");
+        }
+        // Echo cancellation only removes what plays through its sink. Send the
+        // rest of the desktop's audio (a video, music) through it for the call,
+        // so that sound is not heard as speech.
+        let default = pactl_output(&["get-default-sink"]).unwrap_or_default();
+        if default.trim() == hardware.sink {
+            if pactl_output(&["set-default-sink", &sink]).is_ok() {
+                guard.restore_default_sink = Some(hardware.sink.clone());
+            }
+            move_sink_inputs(&hardware.sink, &sink);
         }
         Ok(guard)
     }
@@ -298,6 +316,12 @@ impl Drop for AecGuard {
         let Some(module_id) = self.module_id else {
             return;
         };
+        if let Some(hardware) = self.restore_default_sink.take() {
+            if pactl_output(&["get-default-sink"]).is_ok_and(|d| d.trim() == self.sink) {
+                let _ = pactl_output(&["set-default-sink", &hardware]);
+            }
+            move_sink_inputs(&self.sink, &hardware);
+        }
         match Command::new("pactl")
             .args(["unload-module", &module_id.to_string()])
             .stdout(Stdio::null())
@@ -309,6 +333,31 @@ impl Drop for AecGuard {
                 tracing::warn!(%module_id, %status, "failed to unload echo-cancel module")
             }
             Err(error) => tracing::warn!(%module_id, %error, "failed to unload echo-cancel module"),
+        }
+    }
+}
+
+/// Move every playback stream on sink `from` to sink `to`.
+fn move_sink_inputs(from: &str, to: &str) {
+    let Ok(sinks) = pactl_output(&["list", "short", "sinks"]) else {
+        return;
+    };
+    let Some(from_index) = sinks.lines().find_map(|line| {
+        let mut cols = line.split_whitespace();
+        let index = cols.next()?;
+        (cols.next()? == from).then(|| index.to_owned())
+    }) else {
+        return;
+    };
+    let Ok(inputs) = pactl_output(&["list", "short", "sink-inputs"]) else {
+        return;
+    };
+    for line in inputs.lines() {
+        let mut cols = line.split_whitespace();
+        if let (Some(id), Some(sink)) = (cols.next(), cols.next())
+            && sink == from_index
+        {
+            let _ = pactl_output(&["move-sink-input", id, to]);
         }
     }
 }
