@@ -186,6 +186,9 @@ async fn api_status(State(app): State<ViewerState>) -> Json<serde_json::Value> {
                 "status": t.status,
                 "prompt": t.prompt.chars().take(160).collect::<String>(),
                 "summary": t.summary.map(|s| s.chars().take(200).collect::<String>()),
+                "running_for_secs": matches!(t.status, TaskStatus::Queued | TaskStatus::Running)
+                    .then(|| (chrono::Utc::now() - t.created_at).num_seconds()),
+                "doing_now": t.tool_events.last().map(|e| e.chars().take(120).collect::<String>()),
                 "error": t.error,
             })
         })
@@ -271,6 +274,20 @@ async fn api_command(
                         "task_id": task.id,
                         "deduplicated": deduplicated,
                         "message": message,
+                    })),
+                );
+            }
+            IpcCommand::SteerTask { id, prompt } => {
+                let ok = workers.steer(&id, &prompt);
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": ok,
+                        "message": if ok {
+                            format!("sent new instructions to task {id}")
+                        } else {
+                            format!("task {id} is not running; dispatch a new task instead")
+                        },
                     })),
                 );
             }

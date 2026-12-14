@@ -79,9 +79,10 @@ impl ToolGuest for VoicePlugin {
          Actions: \
          'call_phone' (dial the user's phone now via SIP; if a desktop call is active, warm-transfers it), \
          'handoff_phone' (alias for call_phone), \
-         'status' (compact call state and active tasks), \
-         'dispatch' (non-blocking background task in the full omarchy agent for shell commands, files, web research, or system work — returns immediately while you keep talking; never re-dispatch an already active task), \
-         'cancel_task' (cancel a running/queued background task by task_id, or omit task_id / pass 'all' to cancel all active tasks immediately when the user says stop/cancel/kill), \
+         'status' (call state and background tasks: id, status, prompt, what each is doing now), \
+         'dispatch' (start a background worker; returns at once while you keep talking. Use it for anything that needs more than two quick tool steps: multi-step shell work, searching, browsing, reading files, sending messages through other programs. Several workers can run at once; start one per independent job), \
+         'steer_task' (send more instructions to a running worker by task_id, such as a correction, an extra step, or 'stop after X'; use it instead of dispatching a duplicate. If it reports the task is not running, dispatch a new one), \
+         'cancel_task' (stop a worker by task_id when it is no longer needed or the user changed their mind, or omit task_id / pass 'all' to stop every worker when the user says stop/cancel/kill), \
          'launch_app' (launch allowlisted desktop apps: omarchy-launch-terminal, citrix-sandbox, omarchy-launch-browser, or ladybird), \
          'delegate_code' (open a terminal running a priority coding agent for a coding task), \
          'show_a2ui' (render a native Omarchy Quickshell A2UI v1.0 popup card), \
@@ -102,6 +103,7 @@ impl ToolGuest for VoicePlugin {
                         "handoff_phone",
                         "status",
                         "dispatch",
+                        "steer_task",
                         "cancel_task",
                         "launch_app",
                         "delegate_code",
@@ -124,11 +126,11 @@ impl ToolGuest for VoicePlugin {
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "Task prompt (required when action is 'dispatch' or 'delegate_code')."
+                    "description": "Task prompt (required for 'dispatch' and 'delegate_code'), or the new instructions for 'steer_task'."
                 },
                 "task_id": {
                     "type": "string",
-                    "description": "Task ID to cancel for 'cancel_task', or 'all' (default when omitted) to cancel all active background tasks."
+                    "description": "Task ID for 'steer_task' (required) or 'cancel_task' ('all' or omitted cancels every active task)."
                 },
                 "cwd": {
                     "type": "string",
@@ -198,6 +200,22 @@ impl ToolGuest for VoicePlugin {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "dispatch requires 'prompt'".to_string())?;
                 let payload = json!({ "cmd": "dispatch_task", "prompt": prompt });
+                http_request(Method::Post, "/api/command", Some(&payload))
+            }
+            "steer_task" => {
+                let id = args
+                    .task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "steer_task requires 'task_id'".to_string())?;
+                let prompt = args
+                    .prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "steer_task requires 'prompt'".to_string())?;
+                let payload = json!({ "cmd": "steer_task", "id": id, "prompt": prompt });
                 http_request(Method::Post, "/api/command", Some(&payload))
             }
             "launch_app" => {
@@ -329,6 +347,21 @@ impl ToolGuest for VoicePlugin {
         };
 
         match outcome {
+            // The daemon answers 200 with "ok": false when the command had no
+            // effect (such as steering a finished task); report that as a failure.
+            Ok((status, body))
+                if (200..300).contains(&status)
+                    && serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                        == Some(false) =>
+            {
+                Ok(ToolResult {
+                    success: false,
+                    output: body.clone(),
+                    error: Some(body),
+                })
+            }
             Ok((status, body)) if (200..300).contains(&status) => Ok(ToolResult {
                 success: true,
                 output: body,

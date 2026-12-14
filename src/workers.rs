@@ -9,7 +9,7 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -22,6 +22,7 @@ struct PoolInner {
     state: SharedState,
     gateway: GatewayClient,
     cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    steers: Mutex<HashMap<String, mpsc::UnboundedSender<String>>>,
 }
 
 impl WorkerPool {
@@ -32,6 +33,7 @@ impl WorkerPool {
                 state,
                 gateway,
                 cancels: Mutex::new(HashMap::new()),
+                steers: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -46,7 +48,7 @@ impl WorkerPool {
     pub fn dispatch_checked(&self, prompt: impl Into<String>) -> (BackgroundTask, bool) {
         let prompt = prompt.into();
         let norm_new = normalize_prompt_key(&prompt);
-        let (task, rx) = {
+        let (task, rx, steer_rx) = {
             let mut guard = self.inner.cancels.lock().unwrap();
             if !norm_new.is_empty() {
                 for existing in self.inner.state.list_tasks() {
@@ -73,15 +75,17 @@ impl WorkerPool {
                 error: None,
             };
             let (tx, rx) = oneshot::channel();
+            let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+            self.inner.steers.lock().unwrap().insert(id.clone(), steer_tx);
             guard.insert(id, tx);
             self.inner.state.upsert_task(task.clone());
-            (task, rx)
+            (task, rx, steer_rx)
         };
 
         let pool = self.inner.clone();
         let id = task.id.clone();
         tokio::spawn(async move {
-            run_task(pool, id, prompt, rx).await;
+            run_task(pool, id, prompt, rx, steer_rx).await;
         });
         (task, false)
     }
@@ -106,6 +110,38 @@ impl WorkerPool {
         task.error = Some("cancelled".to_string());
         self.inner.state.upsert_task(task);
         true
+    }
+
+    /// Give a running task more instructions. Returns false when the task is
+    /// not running, so the caller can dispatch a new one instead.
+    pub fn steer(&self, id: &str, instructions: &str) -> bool {
+        let instructions = instructions.trim();
+        if instructions.is_empty() {
+            return false;
+        }
+        let _guard = self.inner.cancels.lock().unwrap();
+        let running = self
+            .inner
+            .state
+            .get_task(id)
+            .is_some_and(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Running));
+        let sent = running
+            && self
+                .inner
+                .steers
+                .lock()
+                .unwrap()
+                .get(id)
+                .is_some_and(|tx| tx.send(instructions.to_string()).is_ok());
+        if sent {
+            self.inner.state.append_transcript(
+                CallSource::Desktop,
+                TranscriptRole::User,
+                format!("Update: {instructions}"),
+                Some(id.to_string()),
+            );
+        }
+        sent
     }
 
     pub fn cancel_all(&self) -> usize {
@@ -136,101 +172,138 @@ async fn run_task(
     id: String,
     prompt: String,
     mut cancel: oneshot::Receiver<()>,
+    mut steer_rx: mpsc::UnboundedReceiver<String>,
+) {
+    run_turns(&pool, &id, prompt, &mut cancel, &mut steer_rx).await;
+    pool.cancels.lock().unwrap().remove(&id);
+    pool.steers.lock().unwrap().remove(&id);
+}
+
+async fn run_turns(
+    pool: &Arc<PoolInner>,
+    id: &str,
+    prompt: String,
+    cancel: &mut oneshot::Receiver<()>,
+    steer_rx: &mut mpsc::UnboundedReceiver<String>,
 ) {
     if prompt.trim().is_empty() {
         finish(
-            &pool,
-            &id,
+            pool,
+            id,
             TaskStatus::Failed,
             String::new(),
             None,
             Some("empty prompt".to_string()),
             true,
         );
-        pool.cancels.lock().unwrap().remove(&id);
         return;
     }
-
-    if !mark_running(&pool, &id) {
-        pool.cancels.lock().unwrap().remove(&id);
+    if !mark_running(pool, id) {
         return;
     }
     pool.state.append_transcript(
         CallSource::Desktop,
         TranscriptRole::User,
         prompt.clone(),
-        Some(id.clone()),
+        Some(id.to_string()),
     );
 
     let session_id = format!("task-{id}");
-    let prompt = with_recent_conversation(&pool.state, &prompt);
-    let agent = pool.agent.clone();
-    let gateway = pool.gateway.clone();
-    let pool_ev = pool.clone();
-    let task_id = id.clone();
-    let final_segment = Arc::new(Mutex::new(String::new()));
-    let final_segment_ev = final_segment.clone();
-    let saw_tool = Arc::new(AtomicBool::new(false));
-    let saw_tool_ev = saw_tool.clone();
+    let mut message = with_recent_conversation(&pool.state, &prompt);
     let approver = desktop_popup_approver();
-    let turn = gateway.send_turn_with_approval(&agent, &session_id, &prompt, Some(&approver), move |ev| {
-        match &ev {
-            GatewayEvent::Chunk(text) => {
-                final_segment_ev.lock().unwrap().push_str(text);
-            }
-            GatewayEvent::Tool { .. } => {
-                // Reset so intermediate pre-tool narration isn't spoken as the final summary.
-                saw_tool_ev.store(true, Ordering::Relaxed);
-                final_segment_ev.lock().unwrap().clear();
-            }
-            _ => {}
-        }
-        apply_event(&pool_ev, &task_id, ev);
-    });
+    let saw_tool = Arc::new(AtomicBool::new(false));
+    loop {
+        let final_segment = Arc::new(Mutex::new(String::new()));
+        // Steering texts the agent may not have acted on: sent after its last
+        // tool call, so the gateway may have dropped them as the turn ended.
+        let unapplied = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (pool_ev, task_id) = (pool.clone(), id.to_string());
+        let (final_segment_ev, saw_tool_ev, unapplied_ev) =
+            (final_segment.clone(), saw_tool.clone(), unapplied.clone());
+        let mut turn = Box::pin(pool.gateway.send_turn_steerable(
+            &pool.agent,
+            &session_id,
+            &message,
+            Some(&approver),
+            Some(&mut *steer_rx),
+            move |ev| {
+                match &ev {
+                    GatewayEvent::Chunk(text) => {
+                        final_segment_ev.lock().unwrap().push_str(text);
+                    }
+                    GatewayEvent::Tool { detail, .. } => {
+                        // Reset so intermediate pre-tool narration isn't spoken as the final summary.
+                        saw_tool_ev.store(true, Ordering::Relaxed);
+                        final_segment_ev.lock().unwrap().clear();
+                        // A tool call (no output yet) means the agent took another step.
+                        if detail.is_empty() {
+                            unapplied_ev.lock().unwrap().clear();
+                        }
+                    }
+                    GatewayEvent::Steered(text) => unapplied_ev.lock().unwrap().push(text.clone()),
+                    _ => {}
+                }
+                apply_event(&pool_ev, &task_id, ev);
+            },
+        ));
 
-    tokio::pin!(turn);
-    let outcome = tokio::select! {
-        _ = &mut cancel => Outcome::Cancelled,
-        result = &mut turn => Outcome::Finished(result),
-    };
+        let outcome = tokio::select! {
+            _ = &mut *cancel => Outcome::Cancelled,
+            result = &mut turn => Outcome::Finished(result),
+        };
+        drop(turn);
 
-    match outcome {
-        Outcome::Cancelled => {
-            // `cancel()` already wrote the status. Do not announce.
-        }
-        Outcome::Finished(Err(err)) => {
-            finish(
-                &pool,
-                &id,
-                TaskStatus::Failed,
-                String::new(),
-                None,
-                Some(err.to_string()),
-                true,
-            );
-        }
-        Outcome::Finished(Ok(())) => {
-            let current = pool.state.get_task(&id);
-            let failed = current
-                .as_ref()
-                .and_then(|t| t.error.clone())
-                .filter(|e| e != "cancelled");
-            let output = current.map(|t| t.output).unwrap_or_default();
-            let final_text = final_segment.lock().unwrap().trim().to_string();
-            // If any tool ran, never fall back to pre-tool narration even when final_text is empty.
-            let spoken_source = if saw_tool.load(Ordering::Relaxed) {
-                Some(final_text)
-            } else {
-                (!final_text.is_empty()).then_some(final_text)
-            };
-            if failed.is_some() {
-                finish(&pool, &id, TaskStatus::Failed, output, spoken_source, failed, true);
-            } else {
-                finish(&pool, &id, TaskStatus::Completed, output, spoken_source, None, true);
+        match outcome {
+            Outcome::Cancelled => {
+                // `cancel()` already wrote the status. Do not announce.
+                return;
+            }
+            Outcome::Finished(Err(err)) => {
+                finish(
+                    pool,
+                    id,
+                    TaskStatus::Failed,
+                    String::new(),
+                    None,
+                    Some(err.to_string()),
+                    true,
+                );
+                return;
+            }
+            Outcome::Finished(Ok(())) => {
+                let current = pool.state.get_task(id);
+                let failed = current
+                    .as_ref()
+                    .and_then(|t| t.error.clone())
+                    .filter(|e| e != "cancelled");
+                let mut follow_up = std::mem::take(&mut *unapplied.lock().unwrap());
+                while let Ok(text) = steer_rx.try_recv() {
+                    follow_up.push(text);
+                }
+                if failed.is_none() && !follow_up.is_empty() {
+                    message = format!(
+                        "New instructions from the user, sent while you were finishing. Apply them now: {}",
+                        follow_up.join(" ")
+                    );
+                    continue;
+                }
+                let output = current.map(|t| t.output).unwrap_or_default();
+                let final_text = final_segment.lock().unwrap().trim().to_string();
+                // If any tool ran, never fall back to pre-tool narration even when final_text is empty.
+                let spoken_source = if saw_tool.load(Ordering::Relaxed) {
+                    Some(final_text)
+                } else {
+                    (!final_text.is_empty()).then_some(final_text)
+                };
+                if failed.is_some() {
+                    finish(pool, id, TaskStatus::Failed, output, spoken_source, failed, true);
+                } else {
+                    finish(pool, id, TaskStatus::Completed, output, spoken_source, None, true);
+                }
+                return;
             }
         }
     }
-    pool.cancels.lock().unwrap().remove(&id);
 }
 
 enum Outcome {
@@ -284,6 +357,7 @@ fn apply_event(pool: &PoolInner, id: &str, ev: GatewayEvent) {
         GatewayEvent::ApprovalRequired(text) => {
             task.output = text;
         }
+        GatewayEvent::Steered(text) => task.tool_events.push(format!("update: {text}")),
         GatewayEvent::Done => {}
     }
     task.updated_at = Utc::now();
@@ -610,6 +684,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn steer_reaches_the_running_turn_and_fails_once_finished() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            ws.send(Message::Text(r#"{"type":"session_start"}"#.into())).await.unwrap();
+            let _ = ws.next().await; // connect
+            ws.send(Message::Text(r#"{"type":"connected"}"#.into())).await.unwrap();
+            let _ = ws.next().await; // the task message
+            ws.send(Message::Text(r#"{"type":"tool_call","name":"shell"}"#.into()))
+                .await
+                .unwrap();
+            let Some(Ok(Message::Text(steer))) = ws.next().await else { panic!("no steer frame") };
+            let _ = seen_tx.send(steer.to_string());
+            ws.send(Message::Text(r#"{"type":"tool_call","name":"shell"}"#.into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(r#"{"type":"chunk","content":"steered"}"#.into())).await.unwrap();
+            ws.send(Message::Text(r#"{"type":"done"}"#.into())).await.unwrap();
+        });
+        let (pool, _state) = pool_for(&format!("ws://{addr}/ws/chat"));
+        let task = pool.dispatch("count files");
+        for _ in 0..100 {
+            if pool.get(&task.id).is_some_and(|t| !t.tool_events.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(pool.steer(&task.id, "only count rust files"));
+        let frame: serde_json::Value =
+            serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), seen_rx).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(frame["type"], "message");
+        assert_eq!(frame["content"], "only count rust files");
+        let done = wait_settled(&pool, &task.id).await;
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(done.output, "steered");
+        assert!(!pool.steer(&task.id, "too late"));
     }
 
     #[test]

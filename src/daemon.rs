@@ -478,6 +478,18 @@ async fn handle_command(ctx: &DaemonContext, cmd: IpcCommand) -> IpcResponse {
                 snapshot: Some(ctx.state.snapshot()),
             }
         }
+        IpcCommand::SteerTask { id, prompt } => {
+            let ok = ctx.workers.steer(&id, &prompt);
+            IpcResponse {
+                ok,
+                message: if ok {
+                    format!("sent new instructions to task {id}")
+                } else {
+                    format!("task {id} is not running; dispatch a new task instead")
+                },
+                snapshot: Some(ctx.state.snapshot()),
+            }
+        }
         IpcCommand::CancelTask { id } => {
             if id.eq_ignore_ascii_case("all") || id == "*" {
                 let count = ctx.workers.cancel_all();

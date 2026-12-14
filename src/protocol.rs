@@ -145,6 +145,8 @@ pub enum IpcCommand {
     AvatarMode { mode: String },
     A2uiAction(A2uiActionPayload),
     CancelTask { id: String },
+    /// Send more instructions to a running background task.
+    SteerTask { id: String, prompt: String },
     ResetSession,
     CancelSpeech,
 }

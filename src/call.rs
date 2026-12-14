@@ -711,10 +711,27 @@ fn is_voxtype_recording() -> bool {
     false
 }
 
-/// "Hang up", "hank up please", "end the call", "bye Marcus", and similar.
-/// Filler words around the command are ignored; anything else means the user
-/// is saying more than goodbye.
+/// "Hang up", "hank up please", "end the call", "bye Marcus", and similar,
+/// including repeats and swearing ("Okay, hang up. Hang up.", "hang the fuck
+/// up"). Filler words around the command are ignored; anything else means the
+/// user is saying more than goodbye.
 fn is_hangup_phrase(text: &str) -> bool {
+    const PHRASES: &[&[&str]] = &[
+        &["hang", "it", "up"],
+        &["hang", "up"],
+        &["hank", "up"],
+        &["hung", "up"],
+        &["hangup"],
+        &["end", "the", "call"],
+        &["end", "call"],
+        &["stop", "the", "call"],
+        &["stop", "call"],
+        &["close", "the", "call"],
+        &["goodbye"],
+        &["bye"],
+        &["that", "s", "all"],
+        &["that", "is", "all"],
+    ];
     let norm: String = text
         .to_lowercase()
         .chars()
@@ -727,32 +744,26 @@ fn is_hangup_phrase(text: &str) -> bool {
                 *w,
                 "yes" | "yeah" | "ok" | "okay" | "please" | "now" | "marcus" | "you" | "can"
                     | "just" | "go" | "ahead" | "and" | "then" | "alright" | "thanks" | "thank"
+                    | "fuck" | "fucking" | "damn" | "the" | "uh" | "um"
             )
         })
         .collect();
-    if words.is_empty() || words.len() > 4 {
+    if words.is_empty() || words.len() > 8 {
         return false;
     }
-    let joined = words.join(" ");
-    matches!(
-        joined.as_str(),
-        "hang up"
-            | "hank up"
-            | "hang it up"
-            | "hung up"
-            | "hangup"
-            | "end call"
-            | "end the call"
-            | "stop call"
-            | "stop the call"
-            | "goodbye"
-            | "bye"
-            | "bye bye"
-            | "goodbye hang up"
-            | "bye hang up"
-            | "that s all"
-            | "that is all"
-    )
+    // Every remaining word must belong to a hang-up phrase.
+    let mut rest = words.as_slice();
+    'outer: while !rest.is_empty() {
+        for phrase in PHRASES {
+            let phrase: Vec<&str> = phrase.iter().copied().filter(|w| *w != "the").collect();
+            if rest.starts_with(&phrase) {
+                rest = &rest[phrase.len()..];
+                continue 'outer;
+            }
+        }
+        return false;
+    }
+    true
 }
 
 fn flush_output(epoch: &AudioEpoch, flush: &watch::Sender<u64>) {
@@ -953,10 +964,10 @@ mod tests {
     #[test]
     fn hangup_matches_misheard_and_padded_commands_only() {
         // "Hank up" and "Yes, hang up" were missed or sent to the agent in real calls.
-        for phrase in ["Hank up.", "Yes, hang up.", "Okay Marcus, hang up please.", "End the call.", "Bye Marcus.", "Thanks, bye."] {
+        for phrase in ["Hank up.", "Yes, hang up.", "Okay Marcus, hang up please.", "End the call.", "Bye Marcus.", "Thanks, bye.", "Okay, hang up. Hang up.", "Hang the fuck up.", "Bye bye."] {
             assert!(is_hangup_phrase(phrase), "{phrase}");
         }
-        for phrase in ["Don't hang up.", "Hang on.", "Say goodbye to my mom.", "Can you call my iPhone?"] {
+        for phrase in ["Don't hang up.", "Hang on.", "Say goodbye to my mom.", "Can you call my iPhone?", "Hang up the poster in the hall.", "Why didn't you hang up?"] {
             assert!(!is_hangup_phrase(phrase), "{phrase}");
         }
     }

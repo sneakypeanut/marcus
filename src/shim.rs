@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -135,13 +135,23 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
             .take(5)
             .map(|t| {
                 let short_prompt: String = t.prompt.chars().take(60).collect();
-                format!("{} ({short_prompt})", t.id)
+                let secs = (chrono::Utc::now() - t.created_at).num_seconds();
+                match t.tool_events.last() {
+                    Some(step) => {
+                        let step: String = step.chars().take(50).collect();
+                        format!("{} ({short_prompt}; {secs}s, now: {step})", short_id(&t.id))
+                    }
+                    None => format!("{} ({short_prompt}; {secs}s)", short_id(&t.id)),
+                }
             })
             .collect();
         if running.is_empty() {
             String::new()
         } else {
-            format!(" Active background tasks: {}. Do not dispatch these again.", running.join("; "))
+            format!(
+                " Running workers: {}.",
+                running.join("; ")
+            )
         }
     };
     if let Some(reply) = local_intent(&app, &user) {
@@ -186,6 +196,7 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
         let model = app.cfg.shim.model_name.clone();
         let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(64);
         let app_clone = app.clone();
+        let user_for_note = user.clone();
         tokio::spawn(async move {
             let _ = tx
                 .send(Ok(sse_chunk(
@@ -198,9 +209,10 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
             let mut full = String::new();
             let mut failure: Option<String> = None;
             let mut directive_filter = DirectiveStreamFilter::default();
-            // Text held back until we know whether a tool call follows it.
-            let mut held = String::new();
-            let mut held_since: Option<Instant> = None;
+            // What to say when the reply was only tags, so the user is not left in silence.
+            let mut ack: Option<&'static str> = None;
+            // Whether this turn ran any tags; read after an abandoned turn finishes.
+            let ran_tags = std::sync::atomic::AtomicBool::new(false);
             let tx_chunk = tx.clone();
             let model_chunk = model.clone();
             let approver = if source == CallSource::Desktop {
@@ -219,32 +231,25 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                             GatewayEvent::Chunk(text) => {
                                 let (spoken, directives) = directive_filter.push(&text);
                                 for d in directives {
+                                    ack = ack.or(Some(directive_ack(&d)));
+                                    ran_tags.store(true, std::sync::atomic::Ordering::Relaxed);
                                     execute_directive(&app_clone, source, d);
                                 }
                                 if !spoken.is_empty() {
-                                    held.push_str(&spoken);
-                                    let since = *held_since.get_or_insert_with(Instant::now);
-                                    // A reply still streaming after the hold window is the
-                                    // answer, not narration before a tool; speak it.
-                                    if since.elapsed() >= NARRATION_HOLD {
-                                        full.push_str(&held);
-                                        let frame = sse_chunk(
-                                            &model_chunk,
-                                            created,
-                                            json!({"content": std::mem::take(&mut held)}),
-                                            None,
-                                        );
-                                        let _ = tx_chunk.try_send(Ok(frame));
-                                    }
+                                    full.push_str(&spoken);
+                                    let frame = sse_chunk(
+                                        &model_chunk,
+                                        created,
+                                        json!({"content": spoken}),
+                                        None,
+                                    );
+                                    let _ = tx_chunk.try_send(Ok(frame));
                                 }
                             }
                             GatewayEvent::ApprovalRequired(text) | GatewayEvent::Error(text) => {
                                 failure = Some(text);
                             }
                             GatewayEvent::Tool { name, detail } => {
-                                // "Let me check..." right before a tool is not worth speaking.
-                                held.clear();
-                                held_since = None;
                                 crate::avatar_telemetry::emit_state("tool", None, Some(&name));
                                 let line = if detail.is_empty() {
                                     name
@@ -258,6 +263,7 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                                     None,
                                 );
                             }
+                            GatewayEvent::Steered(_) => {}
                             GatewayEvent::Done => {
                                 let restore = match app_clone.state.snapshot().call_state {
                                     crate::protocol::CallState::Live => "listening",
@@ -267,9 +273,16 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                                 crate::avatar_telemetry::emit_state(restore, None, None);
                                 let (tail, directives) = directive_filter.finish();
                                 for d in directives {
+                                    ack = ack.or(Some(directive_ack(&d)));
+                                    ran_tags.store(true, std::sync::atomic::Ordering::Relaxed);
                                     execute_directive(&app_clone, source, d);
                                 }
-                                let tail = std::mem::take(&mut held) + &tail;
+                                let mut tail = tail;
+                                if full.trim().is_empty() && tail.trim().is_empty() {
+                                    if let Some(ack) = ack {
+                                        tail = ack.to_string();
+                                    }
+                                }
                                 if !tail.is_empty() {
                                     full.push_str(&tail);
                                     let frame = sse_chunk(
@@ -284,12 +297,23 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                         }
                     });
             // The speech service drops the request when the user interrupts or
-            // keeps talking. Dropping the gateway turn closes its socket, so the
-            // abandoned turn stops instead of running tools nobody asked for.
+            // keeps talking. ZeroClaw still finishes and saves that turn, so
+            // finish it silently: its tags must run, or the agent's history
+            // says it started work that never happened.
+            let mut gateway_turn = Box::pin(gateway_turn);
             let turn = tokio::select! {
-                result = gateway_turn => result,
+                result = &mut gateway_turn => result,
                 _ = tx.closed() => {
-                    tracing::info!("speech client went away; dropped the agent turn");
+                    tracing::info!("speech client went away; finishing the agent turn silently");
+                    let _ = (&mut gateway_turn).await;
+                    app_clone.state.push_voice_note(format!(
+                        "The user did not hear your reply to \"{user_for_note}\".{}",
+                        if ran_tags.load(std::sync::atomic::Ordering::Relaxed) {
+                            " Its tags still ran."
+                        } else {
+                            ""
+                        }
+                    ));
                     let restore = match app_clone.state.snapshot().call_state {
                         crate::protocol::CallState::Live => "listening",
                         crate::protocol::CallState::Muted => "muted",
@@ -299,6 +323,7 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                     return;
                 }
             };
+            drop(gateway_turn);
             if let Err(err) = turn {
                 let restore = match app_clone.state.snapshot().call_state {
                     crate::protocol::CallState::Live => "listening",
@@ -374,7 +399,7 @@ async fn chat(State(app): State<App>, Json(body): Json<ChatRequest>) -> Response
                 GatewayEvent::ApprovalRequired(text) | GatewayEvent::Error(text) => {
                     failure = Some(text);
                 }
-                GatewayEvent::Tool { .. } | GatewayEvent::Done => {}
+                GatewayEvent::Tool { .. } | GatewayEvent::Done | GatewayEvent::Steered(_) => {}
             },
         )
         .await;
@@ -473,8 +498,6 @@ fn local_intent(app: &App, text: &str) -> Option<String> {
     None
 }
 
-/// How long streamed text is held back in case a tool call follows it.
-const NARRATION_HOLD: Duration = Duration::from_millis(1200);
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -547,6 +570,8 @@ fn sse_chunk(model: &str, created: u64, delta: Value, finish: Option<&str>) -> S
 enum InlineDirective {
     Launch(String),
     Dispatch(String),
+    Steer(String, String),
+    Cancel(String),
     Code(String),
     A2ui(Value),
     HandoffPhone,
@@ -665,6 +690,16 @@ fn parse_directive(inner: &str) -> Option<InlineDirective> {
         if !prompt.is_empty() {
             return Some(InlineDirective::Dispatch(prompt.to_string()));
         }
+    } else if let Some(arg) = inner.strip_prefix("STEER:") {
+        if let Some((id, text)) = arg.split_once('|') {
+            let (id, text) = (id.trim(), text.trim());
+            if !id.is_empty() && !text.is_empty() {
+                return Some(InlineDirective::Steer(id.to_string(), text.to_string()));
+            }
+        }
+    } else if let Some(arg) = inner.strip_prefix("CANCEL:") {
+        let id = arg.trim();
+        return Some(InlineDirective::Cancel(if id.is_empty() { "all".to_string() } else { id.to_string() }));
     } else if let Some(arg) = inner.strip_prefix("CODE:") {
         let prompt = arg.trim();
         if !prompt.is_empty() {
@@ -706,8 +741,44 @@ fn execute_directive(app: &App, source: CallSource, dir: InlineDirective) {
             });
         }
         InlineDirective::Dispatch(prompt) => {
-            let task = app.workers.dispatch(prompt);
-            tracing::info!(task_id = %task.id, "dispatched background thread from inline directive");
+            let (task, deduplicated) = app.workers.dispatch_checked(prompt.clone());
+            tracing::info!(task_id = %task.id, deduplicated, "dispatched worker from inline directive");
+            app.state.append_transcript(
+                source,
+                TranscriptRole::Tool,
+                format!("dispatch {}: {prompt}", short_id(&task.id)),
+                None,
+            );
+        }
+        InlineDirective::Steer(id, text) => {
+            let ok = resolve_task_id(app, &id).is_some_and(|full| app.workers.steer(&full, &text));
+            app.state.append_transcript(
+                source,
+                TranscriptRole::Tool,
+                format!("steer {id}: {text}{}", if ok { "" } else { " (not running)" }),
+                None,
+            );
+            if !ok {
+                // The worker already finished; do the instruction as a new job.
+                let task = app.workers.dispatch(text);
+                app.state.push_voice_note(format!(
+                    "Worker {id} had already finished, so your update started a new worker {}.",
+                    short_id(&task.id)
+                ));
+            }
+        }
+        InlineDirective::Cancel(id) => {
+            let count = if id.eq_ignore_ascii_case("all") {
+                app.workers.cancel_all()
+            } else {
+                usize::from(resolve_task_id(app, &id).is_some_and(|full| app.workers.cancel(&full)))
+            };
+            app.state.append_transcript(
+                source,
+                TranscriptRole::Tool,
+                format!("cancel {id}: {count} stopped"),
+                None,
+            );
         }
         InlineDirective::Code(prompt) => {
             let cfg = app.cfg.clone();
@@ -780,6 +851,28 @@ fn execute_directive(app: &App, source: CallSource, dir: InlineDirective) {
             }
         }
     }
+}
+
+fn directive_ack(dir: &InlineDirective) -> &'static str {
+    match dir {
+        InlineDirective::Hangup => "Bye.",
+        InlineDirective::Cancel(_) => "Stopped.",
+        _ => "On it.",
+    }
+}
+
+/// The voice agent sees 8-character task IDs; expand one back to the full ID.
+fn resolve_task_id(app: &App, id: &str) -> Option<String> {
+    let id = id.trim().to_ascii_lowercase();
+    app.workers
+        .list()
+        .into_iter()
+        .map(|t| t.id)
+        .find(|full| !id.is_empty() && full.starts_with(&id))
+}
+
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
 }
 
 fn last_user_text(messages: &[Value]) -> String {
@@ -922,6 +1015,13 @@ mod tests {
             Some(InlineDirective::AvatarMode("toggle".to_string()))
         );
         assert!(parse_directive("AVATAR: somewhere").is_none());
+        assert_eq!(
+            parse_directive("STEER: 1a2b3c4d | also check the uptime"),
+            Some(InlineDirective::Steer("1a2b3c4d".into(), "also check the uptime".into()))
+        );
+        assert!(parse_directive("STEER: 1a2b3c4d").is_none());
+        assert_eq!(parse_directive("CANCEL: 1a2b3c4d"), Some(InlineDirective::Cancel("1a2b3c4d".into())));
+        assert_eq!(parse_directive("CANCEL:"), Some(InlineDirective::Cancel("all".into())));
     }
 
     #[tokio::test]

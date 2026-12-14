@@ -49,6 +49,8 @@ pub enum GatewayEvent {
     Done,
     Error(String),
     ApprovalRequired(String),
+    /// A steering message was sent into the running turn.
+    Steered(String),
 }
 
 #[derive(Clone)]
@@ -99,6 +101,25 @@ impl GatewayClient {
         session_id: &str,
         message: &str,
         approver: Option<&ApprovalDecider>,
+        on_event: F,
+    ) -> Result<()>
+    where
+        F: FnMut(GatewayEvent),
+    {
+        self.send_turn_steerable(agent, session_id, message, approver, None, on_event)
+            .await
+    }
+
+    /// Like `send_turn_with_approval`, and also forwards each text from `steer`
+    /// into the running turn; the gateway hands it to the agent between tool
+    /// rounds. Each forwarded text is reported as `GatewayEvent::Steered`.
+    pub async fn send_turn_steerable<F>(
+        &self,
+        agent: &str,
+        session_id: &str,
+        message: &str,
+        approver: Option<&ApprovalDecider>,
+        mut steer: Option<&mut tokio::sync::mpsc::UnboundedReceiver<String>>,
         mut on_event: F,
     ) -> Result<()>
     where
@@ -124,7 +145,21 @@ impl GatewayClient {
             .context("send message")?;
 
         loop {
-            let frame = match next_json(&mut ws).await {
+            let next = match steer.as_deref_mut() {
+                Some(rx) => tokio::select! {
+                    frame = next_json(&mut ws) => frame,
+                    Some(text) = rx.recv() => {
+                        let body = serde_json::json!({"type": "message", "content": text});
+                        ws.send(Message::Text(body.to_string().into()))
+                            .await
+                            .context("send steering message")?;
+                        on_event(GatewayEvent::Steered(text));
+                        continue;
+                    }
+                },
+                None => next_json(&mut ws).await,
+            };
+            let frame = match next {
                 Ok(v) => v,
                 Err(err) => {
                     on_event(GatewayEvent::Error(err.to_string()));
@@ -141,6 +176,14 @@ impl GatewayClient {
             } else if kind == "done" {
                 on_event(GatewayEvent::Done);
                 return Ok(());
+            } else if kind == "error"
+                && frame
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|c| c.starts_with("STEERING") || c == "EMPTY_CONTENT")
+            {
+                // A rejected steering message; the turn itself keeps running.
+                tracing::warn!(?frame, "gateway rejected a steering message");
             } else if kind == "error" {
                 let detail = frame
                     .get("message")
